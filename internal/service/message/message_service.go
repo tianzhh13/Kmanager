@@ -149,6 +149,16 @@ func (s *Service) QueryMessages(ctx context.Context, userID int64, role string, 
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert timestamp to offset: %w", err)
 		}
+		// ListOffsets 协议在给定时间戳之后没有任何消息时返回 -1；
+		// 此时该时间戳后无消息可查，直接返回空结果（而非回退到最旧消息）
+		if offset < 0 || offset >= partEnd {
+			return &QueryMessagesResponse{
+				Data:             []kafka.MessageRecord{},
+				PartitionOffsets: PartitionOffsets{Start: partStart, End: partEnd},
+				FetchedFrom:      partEnd,
+				Total:            0,
+			}, nil
+		}
 		req.StartOffset = offset
 	}
 
