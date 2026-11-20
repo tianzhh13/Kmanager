@@ -132,6 +132,7 @@ func (c *Collector) runLoop() {
 // collectAll 并发采集所有集群
 func (c *Collector) collectAll() {
 	if !c.vmClient.IsEnabled() {
+		logger.Warn("VictoriaMetrics is disabled, skipping collection")
 		return
 	}
 
@@ -143,6 +144,7 @@ func (c *Collector) collectAll() {
 	}
 
 	if len(clusters) == 0 {
+		logger.Warn("No clusters to collect")
 		return
 	}
 

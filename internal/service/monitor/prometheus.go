@@ -117,9 +117,12 @@ func (s *Service) GetClusterMetrics(ctx context.Context, clusterID int64) (*Clus
 	}
 
 	// 2. 从内置 Kafka Exporter 获取消费者组 Lag
-	consumerGroups, err := s.kafkaExporter.GetAllConsumerGroupLags(ctx, clusterID)
+	// 使用独立超时 context，防止坏 broker 半死状态导致 AdminClient RPC 永久挂起
+	cgCtx, cgCancel := context.WithTimeout(ctx, 30*time.Second)
+	consumerGroups, err := s.kafkaExporter.GetAllConsumerGroupLags(cgCtx, clusterID)
+	cgCancel()
 	if err != nil {
-		logger.Warn("Failed to get consumer group lags", "cluster_id", clusterID, "error", err)
+		logger.Warn("Failed to get consumer group lags (30s timeout)", "cluster_id", clusterID, "error", err)
 		response.KafkaExporterAvailable = false
 	} else {
 		response.ConsumerGroups = consumerGroups
@@ -127,9 +130,11 @@ func (s *Service) GetClusterMetrics(ctx context.Context, clusterID int64) (*Clus
 	}
 
 	// 3. 获取元数据
-	metadata, err := s.kafkaExporter.GetClusterMetadata(ctx, clusterID)
+	metaCtx, metaCancel := context.WithTimeout(ctx, 15*time.Second)
+	metadata, err := s.kafkaExporter.GetClusterMetadata(metaCtx, clusterID)
+	metaCancel()
 	if err != nil {
-		logger.Warn("Failed to get cluster metadata", "cluster_id", clusterID, "error", err)
+		logger.Warn("Failed to get cluster metadata (15s timeout)", "cluster_id", clusterID, "error", err)
 	} else {
 		response.Brokers = metadata.Brokers
 		response.BrokerCount = len(metadata.Brokers)
@@ -917,7 +922,9 @@ func (s *Service) GetAdminClientBrokerCounts(ctx context.Context, clusterIDs []i
 
 	for _, id := range clusterIDs {
 		go func(clusterID int64) {
-			meta, err := s.kafkaExporter.GetClusterMetadata(ctx, clusterID)
+			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			meta, err := s.kafkaExporter.GetClusterMetadata(cctx, clusterID)
 			if err == nil && meta != nil {
 				ch <- brokerResult{clusterID: clusterID, count: len(meta.Brokers)}
 			} else {
@@ -943,7 +950,9 @@ func (s *Service) GetAdminClientPartitionCounts(ctx context.Context, clusterIDs 
 
 	for _, id := range clusterIDs {
 		go func(clusterID int64) {
-			partitionCount, err := s.GetTopicPartitionCount(ctx, clusterID)
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			partitionCount, err := s.GetTopicPartitionCount(cctx, clusterID)
 			if err != nil {
 				ch <- 0
 				return
@@ -973,7 +982,9 @@ func (s *Service) GetAdminClientConsumerGroupStats(ctx context.Context, clusterI
 
 	for _, id := range clusterIDs {
 		go func(clusterID int64) {
-			groups, err := s.GetConsumerGroupLags(ctx, clusterID)
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			groups, err := s.GetConsumerGroupLags(cctx, clusterID)
 			if err != nil {
 				ch <- cgResult{}
 				return

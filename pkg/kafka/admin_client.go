@@ -62,6 +62,11 @@ func NewAdminClient(cluster *models.Cluster, authConfigJSON string) (*AdminClien
 	config := sarama.NewConfig()
 	config.Version = sarama.V2_8_0_0
 
+	// 设置网络超时，防止 broker 半死状态（TCP 可连但不响应）导致采集永久挂起
+	config.Net.DialTimeout = 10 * time.Second
+	config.Net.ReadTimeout = 15 * time.Second
+	config.Net.WriteTimeout = 15 * time.Second
+
 	// 创建集群感知的解析器
 	// 如果 ClusterHostResolver 已注入且集群有名称，优先使用集群感知解析
 	resolve := HostResolver
