@@ -158,7 +158,7 @@ func (e *executor) createTopic(ctx context.Context, ticket *models.Ticket, appli
 	return nil
 }
 
-// executePermissionGrant 执行申请权限工单
+// executePermissionGrant 执行申请权限工单（单个 / 批量共用：按条目逐个处理，幂等可重试）
 func (e *executor) executePermissionGrant(ctx context.Context, ticket *models.Ticket) (string, string, error) {
 	form, err := ParsePermissionGrantForm(ticket.Form)
 	if err != nil {
@@ -166,43 +166,83 @@ func (e *executor) executePermissionGrant(ctx context.Context, ticket *models.Ti
 	}
 
 	result := &executeResult{}
-	encryptedCredential := ""
+	var creds []credentialData
+	var failed []string
 
-	// 1. 新建用户（幂等：已存在则跳过，不覆盖密码）
-	if form.Mode == ModeNewUser {
-		password, genErr := generatePassword(24)
-		if genErr != nil {
-			return "", "", fmt.Errorf("failed to generate password: %w", genErr)
+	for _, item := range form.BatchItems() {
+		itemCred, itemErr := e.executePermissionGrantItem(ctx, ticket, form, item, result)
+		if itemErr != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", item.Username, itemErr))
+			continue
 		}
-		err = e.scramSvc.CreateUser(ctx, &scram.CreateUserRequest{
-			ClusterID: ticket.ClusterID,
-			Username:  form.Username,
-			Password:  password,
-			Mechanism: form.Mechanism,
-		})
-		if err != nil {
-			if errors.Is(err, scram.ErrUserAlreadyExists) {
-				result.addSkipped(fmt.Sprintf("SCRAM 用户 %s 已存在，跳过创建", form.Username))
-			} else {
-				return "", "", err
+		if itemCred != nil {
+			creds = append(creds, *itemCred)
+		}
+	}
+
+	// 批量允许部分成功：失败项记入错误信息，工单标记失败后可直接重试（已授权的自动跳过）
+	var encryptedCredential string
+	if len(failed) > 0 {
+		var credJSON string
+		if len(creds) > 0 {
+			if b, err := json.Marshal(creds); err == nil {
+				enc, encErr := e.encryptSvc.EncryptString(string(b))
+				if encErr == nil {
+					credJSON = enc
+				}
 			}
-		} else {
-			result.addCreated(fmt.Sprintf("SCRAM 用户 %s（%s）", form.Username, form.Mechanism))
-			credData, _ := json.Marshal(&credentialData{
-				Username:  form.Username,
-				Password:  password,
-				Mechanism: form.Mechanism,
-			})
-			encryptedCredential, err = e.encryptSvc.EncryptString(string(credData))
+		}
+		return result.toJSON(), credJSON, fmt.Errorf("%d/%d 个用户授权失败: %s", len(failed), len(form.BatchItems()), strings.Join(failed, "；"))
+	}
+
+	if len(creds) > 0 {
+		// 统一存数组（单个用户也是单元素数组，前端统一按列表渲染）
+		if b, err := json.Marshal(creds); err == nil {
+			encryptedCredential, err = e.encryptSvc.EncryptString(string(b))
 			if err != nil {
-				return "", "", fmt.Errorf("failed to encrypt credential: %w", err)
+				return result.toJSON(), "", fmt.Errorf("failed to encrypt credential: %w", err)
 			}
 		}
 	}
 
+	return result.toJSON(), encryptedCredential, nil
+}
+
+// executePermissionGrantItem 执行单个条目：按需建用户（auto/new_user，幂等）+ 授权 ACL（幂等）。
+// 返回新建用户的凭证（仅有新建时非 nil）
+func (e *executor) executePermissionGrantItem(ctx context.Context, ticket *models.Ticket, form *PermissionGrantForm, item *PermissionGrantItem, result *executeResult) (*credentialData, error) {
+	principal := item.Principal()
+
+	// 1. 按需新建用户（幂等：已存在则跳过，不覆盖密码）。
+	// new_user：仅当不存在时建（已存在视为跳过）；auto（批量）：存在则仅授权
+	if form.Mode == ModeNewUser || form.Mode == ModeAuto {
+		password, genErr := generatePassword(24)
+		if genErr != nil {
+			return nil, fmt.Errorf("failed to generate password: %w", genErr)
+		}
+		err := e.scramSvc.CreateUser(ctx, &scram.CreateUserRequest{
+			ClusterID: ticket.ClusterID,
+			Username:  item.Username,
+			Password:  password,
+			Mechanism: form.Mechanism,
+		})
+		switch {
+		case err == nil:
+			result.addCreated(fmt.Sprintf("SCRAM 用户 %s（%s）", item.Username, form.Mechanism))
+			return &credentialData{
+				Username:  item.Username,
+				Password:  password,
+				Mechanism: form.Mechanism,
+			}, nil
+		case errors.Is(err, scram.ErrUserAlreadyExists):
+			result.addSkipped(fmt.Sprintf("SCRAM 用户 %s 已存在，跳过创建", item.Username))
+		default:
+			return nil, err
+		}
+	}
+
 	// 2. 展开并创建 ACL（幂等：按 principal 比对既有 ACL 去重）
-	rules := form.ExpandACLs()
-	principal := form.Principal()
+	rules := item.ExpandACLs()
 
 	resp, err := e.aclSvc.ListACLs(ctx, &acl.ListACLsRequest{
 		ClusterID: ticket.ClusterID,
@@ -211,7 +251,7 @@ func (e *executor) executePermissionGrant(ctx context.Context, ticket *models.Ti
 		Limit:     1000,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("failed to list existing acls: %w", err)
+		return nil, fmt.Errorf("failed to list existing acls: %w", err)
 	}
 	existing := make(map[string]bool, len(resp.Data))
 	for _, a := range resp.Data {
@@ -233,17 +273,17 @@ func (e *executor) executePermissionGrant(ctx context.Context, ticket *models.Ti
 			ResourcePattern: models.PatternType(rule.ResourcePattern),
 			Principal:       principal,
 			Operation:       models.OperationType(rule.Operation),
-			PermissionType:  models.PermissionTypeAllow,
+			PermissionType:   models.PermissionTypeAllow,
 		})
 		if err != nil {
-			return "", "", fmt.Errorf("failed to create acl %s %s %s: %w",
+			return nil, fmt.Errorf("failed to create acl %s %s %s: %w",
 				rule.ResourceType, rule.ResourceName, rule.Operation, err)
 		}
 		result.addCreated(fmt.Sprintf("ACL: %s %s [%s] %s -> %s",
 			strings.ToUpper(rule.ResourceType), rule.ResourceName, rule.ResourcePattern, rule.Operation, principal))
 	}
 
-	return result.toJSON(), encryptedCredential, nil
+	return nil, nil
 }
 
 // generatePassword 生成随机密码（排除易混淆字符）

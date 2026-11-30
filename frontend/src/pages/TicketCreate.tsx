@@ -7,7 +7,15 @@ import { topicService } from '../services/topic'
 import { clusterAPI, ClusterOption } from '../services/cluster'
 import { scramUserService, ScramUser } from '../services/scramUser'
 import { TOPIC_NAME_REGEX, MAX_TOPIC_BATCH_ROWS, TopicBatchRow, parseTopicBatchCSV, downloadTopicTemplate, readCSVFileAsText } from '../utils/topicBatch'
+import { PermissionBatchRow, parsePermissionBatchCSV, downloadPermissionTemplate } from '../utils/permissionBatch'
 import { LabelTag } from '../components/bento'
+
+// 权限模板中文（预览表格用）
+const permissionLabelsText: Record<string, string> = {
+  read: '只读',
+  write: '只写',
+  read_write: '读写',
+}
 
 const TicketCreate: React.FC = () => {
   const navigate = useNavigate()
@@ -23,6 +31,10 @@ const TicketCreate: React.FC = () => {
   const [topicMode, setTopicMode] = useState<'single' | 'batch'>('single')
   const [batchRows, setBatchRows] = useState<TopicBatchRow[]>([])
   const [batchChecking, setBatchChecking] = useState(false)
+
+  // 权限工单填写模式：单个申请 / 批量导入
+  const [permMode, setPermMode] = useState<'single' | 'batch'>('single')
+  const [permRows, setPermRows] = useState<PermissionBatchRow[]>([])
 
   // 表单相关状态（ACL 预览需要实时值）
   const [mode, setMode] = useState<'new_user' | 'existing_user'>('new_user')
@@ -78,6 +90,8 @@ const TicketCreate: React.FC = () => {
     setExtras([])
     setTopicMode('single')
     setBatchRows([])
+    setPermMode('single')
+    setPermRows([])
   }
 
   // 提交前 ACL 预览
@@ -178,6 +192,60 @@ const TicketCreate: React.FC = () => {
         },
       })
       message.success(`工单 ${t.ticket_no} 提交成功（共 ${validRows.length} 个 Topic），等待审批`)
+      navigate('/tickets')
+    } catch (error: any) {
+      message.error(error?.response?.data?.error || '提交失败')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  // ============ 权限批量导入 ============
+  const handlePermCSVFile = async (file: File) => {
+    const text = await readCSVFileAsText(file)
+    const { rows, error } = parsePermissionBatchCSV(text)
+    if (error) {
+      message.error(error)
+      return
+    }
+    setPermRows(rows)
+    const invalid = rows.filter(r => r.errors.length > 0).length
+    if (invalid > 0) {
+      message.warning(`解析完成：${rows.length} 行，其中 ${invalid} 行校验不通过（见预览标红行）`)
+    } else {
+      message.success(`解析完成：${rows.length} 行，全部校验通过`)
+    }
+  }
+
+  const removePermRow = (line: number) => {
+    setPermRows(prev => prev.filter(r => r.line !== line))
+  }
+
+  const permInvalidCount = permRows.filter(r => r.errors.length > 0).length
+
+  // 权限批量提交：全部行合并为一张工单（auto 模式：用户存在仅授权，不存在执行时自动新建）
+  const handlePermBatchSubmit = async () => {
+    if (!clusterId || permInvalidCount > 0) return
+    const validRows = permRows.filter(r => r.errors.length === 0)
+    setSubmitting(true)
+    try {
+      const t = await ticketService.submit({
+        type: 'permission_grant',
+        cluster_id: clusterId,
+        form: {
+          mode: 'auto',
+          mechanism: selectedCluster?.sasl_mechanism === 'SCRAM-SHA-512' ? 'SCRAM-SHA-512' : 'SCRAM-SHA-256',
+          items: validRows.map(r => ({
+            username: r.username,
+            permission: r.permission,
+            topics: r.topics,
+            topic_pattern: r.topic_pattern,
+            group_prefix: r.group_prefix,
+            extras: r.extras,
+          })),
+        },
+      })
+      message.success(`工单 ${t.ticket_no} 提交成功（共 ${validRows.length} 个用户），等待审批`)
       navigate('/tickets')
     } catch (error: any) {
       message.error(error?.response?.data?.error || '提交失败')
@@ -371,6 +439,76 @@ const TicketCreate: React.FC = () => {
   // ============ 申请权限表单 ============
   const renderPermissionForm = () => (
     <Form form={form} layout="vertical" style={{ maxWidth: 720 }}>
+      <Form.Item label="填写方式">
+        <Radio.Group value={permMode} onChange={e => setPermMode(e.target.value)}>
+          <Radio.Button value="single">单个申请</Radio.Button>
+          <Radio.Button value="batch">批量导入</Radio.Button>
+        </Radio.Group>
+      </Form.Item>
+
+      {permMode === 'batch' ? (
+        <div>
+          <div style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
+            <Button icon={<DownloadOutlined />} onClick={downloadPermissionTemplate}>下载 CSV 模板</Button>
+            <Upload accept=".csv" showUploadList={false} beforeUpload={(file) => { handlePermCSVFile(file); return false }}>
+              <Button icon={<UploadOutlined />}>上传 CSV 文件</Button>
+            </Upload>
+          </div>
+          <div style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 12 }}>
+            固定 6 列：username, permission, topics, topic_pattern, group_prefix,extras；
+            permission 取 read/write/read_write，topics 多个用分号分隔，extras 取
+            describeconfigs/group_describe。用户不存在时执行阶段自动新建（凭证一次性查看），存在则仅授权。
+            全部行合并为一张工单，写多的行可在预览中直接删除。
+          </div>
+
+          {permRows.length > 0 && (
+            <div className="bento-card" style={{ marginBottom: 16 }}>
+              <div className="bento-card-inner">
+                <div style={{ fontWeight: 600, marginBottom: 8 }}>
+                  预览（共 {permRows.length} 行，{permInvalidCount > 0 ? <span style={{ color: 'var(--status-danger, #dc2626)' }}>{permInvalidCount} 行校验不通过</span> : '全部校验通过'}）
+                </div>
+                <div style={{ maxHeight: 320, overflow: 'auto' }}>
+                  <table className="bento-table" style={{ width: '100%', tableLayout: 'fixed' }}>
+                    <thead>
+                      <tr>
+                        <th style={{ width: 48 }}>行号</th>
+                        <th style={{ width: 120 }}>用户名</th>
+                        <th style={{ width: 64 }}>权限</th>
+                        <th>Topics</th>
+                        <th style={{ width: 64 }}>匹配</th>
+                        <th style={{ width: 96 }}>消费组前缀</th>
+                        <th style={{ width: 110 }}>增强</th>
+                        <th style={{ width: 150 }}>校验</th>
+                        <th style={{ width: 48 }}>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {permRows.map(r => (
+                        <tr key={r.line} style={r.errors.length > 0 ? { background: 'rgba(220, 38, 38, 0.05)' } : undefined}>
+                          <td>{r.line}</td>
+                          <td style={{ wordBreak: 'break-all' }}><code>{r.username}</code></td>
+                          <td>{permissionLabelsText[r.permission]}</td>
+                          <td style={{ wordBreak: 'break-word' }}>{r.topics.join('; ')}</td>
+                          <td>{r.topic_pattern === 'prefixed' ? '前缀' : '精确'}</td>
+                          <td style={{ wordBreak: 'break-all' }}>{r.group_prefix || '-'}</td>
+                          <td style={{ wordBreak: 'break-word' }}>{r.extras.join('; ') || '-'}</td>
+                          <td style={{ wordBreak: 'break-word', color: r.errors.length > 0 ? 'var(--status-danger, #dc2626)' : 'var(--status-success, #16a34a)', fontSize: 13 }}>
+                            {r.errors.length > 0 ? r.errors.join('；') : '通过'}
+                          </td>
+                          <td>
+                            <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => removePermRow(r.line)} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
       <Form.Item label="授权对象" required>
         <Radio.Group
           value={mode}
@@ -501,6 +639,8 @@ const TicketCreate: React.FC = () => {
           </div>
         </div>
       )}
+        </>
+      )}
     </Form>
   )
 
@@ -568,6 +708,16 @@ const TicketCreate: React.FC = () => {
               onClick={handleBatchSubmit}
             >
               提交工单（共 {batchRows.length - batchInvalidCount} 个 Topic，合并为一张工单）
+            </Button>
+          ) : type === 'permission_grant' && permMode === 'batch' ? (
+            <Button
+              type="primary"
+              size="large"
+              loading={submitting}
+              disabled={permRows.length === 0 || permInvalidCount > 0}
+              onClick={handlePermBatchSubmit}
+            >
+              提交工单（共 {permRows.length - permInvalidCount} 个用户，合并为一张工单）
             </Button>
           ) : (
             <Button type="primary" size="large" loading={submitting} onClick={handleSubmit}>

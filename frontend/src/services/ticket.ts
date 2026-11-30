@@ -55,7 +55,7 @@ export interface TopicBatchCreateForm {
   items: TopicCreateItem[]
 }
 
-// 申请权限表单
+// 申请权限表单（单个申请）
 export interface PermissionGrantForm {
   mode: 'new_user' | 'existing_user'
   username: string
@@ -65,6 +65,23 @@ export interface PermissionGrantForm {
   topic_pattern: 'literal' | 'prefixed'
   group_prefix: string
   extras: string[]
+}
+
+// 批量申请权限条目（一个用户的一组权限）
+export interface PermissionGrantItem {
+  username: string
+  permission: 'read' | 'write' | 'read_write'
+  topics: string[]
+  topic_pattern: 'literal' | 'prefixed'
+  group_prefix: string
+  extras: string[]
+}
+
+// 申请权限表单（批量导入：全部行合并为一张工单，mode 固定为 auto）
+export interface PermissionBatchCreateForm {
+  mode: 'auto'
+  mechanism: 'SCRAM-SHA-256' | 'SCRAM-SHA-512'
+  items: PermissionGrantItem[]
 }
 
 // 工单列表请求
@@ -113,7 +130,7 @@ export const ticketService = {
     return response.data
   },
 
-  submit: async (data: { type: TicketType; cluster_id: number; form: TopicCreateForm | TopicBatchCreateForm | PermissionGrantForm }): Promise<Ticket> => {
+  submit: async (data: { type: TicketType; cluster_id: number; form: TopicCreateForm | TopicBatchCreateForm | PermissionGrantForm | PermissionBatchCreateForm }): Promise<Ticket> => {
     const response = await api.post('/tickets', data)
     return response.data
   },
@@ -138,9 +155,9 @@ export const ticketService = {
     return response.data
   },
 
-  takeCredential: async (id: number): Promise<{ username: string; password: string; mechanism: string }> => {
+  takeCredential: async (id: number): Promise<{ username: string; password: string; mechanism: string }[]> => {
     const response = await api.post(`/tickets/${id}/credentials`)
-    return response.data
+    return response.data.credentials || []
   },
 }
 

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Button, Tabs, Drawer, Modal, Input, Select, message } from 'antd'
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons'
-import { ticketService, Ticket, TicketStatus, TicketType, TicketExecuteResult, expandACLPreview, PermissionGrantForm, TopicCreateForm, TopicCreateItem } from '../services/ticket'
+import { ticketService, Ticket, TicketStatus, TicketType, TicketExecuteResult, expandACLPreview, PermissionGrantForm, PermissionGrantItem, TopicCreateForm, TopicCreateItem } from '../services/ticket'
 import { clusterAPI, ClusterOption } from '../services/cluster'
 import { StatCard, LabelTag, LabelColor } from '../components/bento'
 import { useAppSelector } from '../store/hooks'
@@ -47,7 +47,7 @@ const TicketCenter: React.FC = () => {
   const [detail, setDetail] = useState<Ticket | null>(null)
   const [actionLoading, setActionLoading] = useState(false)
   const [rejectModal, setRejectModal] = useState<{ open: boolean; remark: string }>({ open: false, remark: '' })
-  const [credentialModal, setCredentialModal] = useState<{ open: boolean; data: { username: string; password: string; mechanism: string } | null }>({ open: false, data: null })
+  const [credentialModal, setCredentialModal] = useState<{ open: boolean; data: { username: string; password: string; mechanism: string }[] | null }>({ open: false, data: null })
 
   // 拉取集群基础信息（options 接口对所有用户可见，用于展示集群名）
   useEffect(() => {
@@ -163,8 +163,8 @@ const TicketCenter: React.FC = () => {
   const handleTakeCredential = async (id: number) => {
     setActionLoading(true)
     try {
-      const cred = await ticketService.takeCredential(id)
-      setCredentialModal({ open: true, data: cred })
+      const creds = await ticketService.takeCredential(id)
+      setCredentialModal({ open: true, data: creds })
       // 凭证一次性展示，同时刷新详情（credential_viewed_at 已更新）
       const t = await ticketService.get(id)
       setDetail(t)
@@ -181,9 +181,9 @@ const TicketCenter: React.FC = () => {
   const canCancel = detail && isApplicant && detail.status === 'pending'
   const canRetry = detail && isAdmin && detail.status === 'failed'
 
-  // 权限工单的表单与凭证可用性
+  // 权限工单的表单与凭证可用性（new_user 单个 / auto 批量都可能含新建用户凭证）
   const detailForm = detail ? JSON.parse(detail.form || '{}') : null
-  const isNewUserTicket = detail?.type === 'permission_grant' && detailForm?.mode === 'new_user'
+  const isNewUserTicket = detail?.type === 'permission_grant' && (detailForm?.mode === 'new_user' || detailForm?.mode === 'auto')
   const canViewCredential = detail && isApplicant && detail.status === 'succeeded' && isNewUserTicket && !detail.credential_viewed_at
 
   // ============ 渲染 ============
@@ -243,6 +243,77 @@ const TicketCenter: React.FC = () => {
       )
     }
     const form = detailForm as PermissionGrantForm
+    // 批量导入工单：items 里是每个用户的一组权限
+    const items = (detailForm as { items?: PermissionGrantItem[] }).items
+    if (items?.length) {
+      return (
+        <div>
+          <table className="bento-table" style={{ marginBottom: 16 }}>
+            <thead>
+              <tr>
+                <th style={{ width: 48 }}>#</th>
+                <th style={{ width: 120 }}>用户名</th>
+                <th style={{ width: 64 }}>权限</th>
+                <th>Topics</th>
+                <th style={{ width: 64 }}>匹配</th>
+                <th style={{ width: 96 }}>消费组前缀</th>
+                <th>增强</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((it, i) => (
+                <tr key={i}>
+                  <td>{i + 1}</td>
+                  <td style={{ wordBreak: 'break-all' }}><code>{it.username}</code></td>
+                  <td>{permissionLabels[it.permission] || it.permission}</td>
+                  <td style={{ wordBreak: 'break-word' }}>{it.topics?.join('；')}</td>
+                  <td>{it.topic_pattern === 'prefixed' ? '前缀' : '精确'}</td>
+                  <td style={{ wordBreak: 'break-all' }}>{it.group_prefix || '-'}</td>
+                  <td style={{ wordBreak: 'break-word' }}>{it.extras?.length ? it.extras.join('；') : '-'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {/* ACL 展开（只读预览，与单个申请的 ACL 规则一致） */}
+          {items.map((it, i) => {
+            const rules = expandACLPreview({
+              mode: 'new_user',
+              username: it.username,
+              mechanism: 'SCRAM-SHA-256',
+              permission: it.permission,
+              topics: it.topics,
+              topic_pattern: it.topic_pattern,
+              group_prefix: it.group_prefix,
+              extras: it.extras,
+            })
+            return (
+              <div key={i} style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 4 }}>
+                  用户 <code>{it.username}</code> 的 ACL（{rules.length} 条）：
+                </div>
+                <table className="bento-table">
+                  <thead>
+                    <tr><th>资源类型</th><th>资源名称</th><th>匹配</th><th>操作</th><th>权限</th><th>HOST</th></tr>
+                  </thead>
+                  <tbody>
+                    {rules.map((r, j) => (
+                      <tr key={j}>
+                        <td style={{ textAlign: 'center' }}>{r.resource_type.toUpperCase()}</td>
+                        <td><code>{r.resource_name}</code></td>
+                        <td style={{ textAlign: 'center' }}>{r.resource_pattern.toUpperCase()}</td>
+                        <td style={{ textAlign: 'center' }}>{r.operation.toUpperCase()}</td>
+                        <td style={{ textAlign: 'center' }}>ALLOW</td>
+                        <td style={{ textAlign: 'center' }}>*</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          })}
+        </div>
+      )
+    }
     const aclRules = expandACLPreview(form)
     return (
       <div>
@@ -517,10 +588,17 @@ const TicketCenter: React.FC = () => {
               密码关闭弹窗后无法再次查看，请立即保存到安全的地方。
             </div>
             <table className="bento-table">
+              <thead>
+                <tr><th>用户名</th><th>密码</th><th style={{ width: 110 }}>机制</th></tr>
+              </thead>
               <tbody>
-                <tr><td style={{ width: 100, color: 'var(--text-muted)' }}>用户名</td><td><code>{credentialModal.data.username}</code></td></tr>
-                <tr><td style={{ color: 'var(--text-muted)' }}>密码</td><td><code style={{ userSelect: 'all' }}>{credentialModal.data.password}</code></td></tr>
-                <tr><td style={{ color: 'var(--text-muted)' }}>机制</td><td>{credentialModal.data.mechanism}</td></tr>
+                {credentialModal.data.map((cred, i) => (
+                  <tr key={i}>
+                    <td><code>{cred.username}</code></td>
+                    <td><code style={{ userSelect: 'all' }}>{cred.password}</code></td>
+                    <td>{cred.mechanism}</td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

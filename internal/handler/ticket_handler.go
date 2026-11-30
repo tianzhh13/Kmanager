@@ -196,12 +196,12 @@ func (h *TicketHandler) TakeCredential(c *gin.Context) {
 	userID := middleware.GetUserID(c)
 	username := middleware.GetUsername(c)
 
-	cred, err := h.ticketSvc.TakeCredential(c.Request.Context(), userID, username, ticketID)
+	creds, err := h.ticketSvc.TakeCredential(c.Request.Context(), userID, username, ticketID)
 	if err != nil {
 		respondTicketError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, cred)
+	c.JSON(http.StatusOK, gin.H{"credentials": creds})
 }
 
 // respondTicketError 工单错误统一响应

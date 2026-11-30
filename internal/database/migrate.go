@@ -23,6 +23,8 @@ func AutoMigrate(db *gorm.DB) error {
 		&models.HostMapping{},
 		&models.TokenBlacklist{},
 		&models.Ticket{},
+		&models.ConsumerGroupActivity{},
+		&models.ConsumerGroupEvent{},
 	)
 
 	if err != nil {

@@ -82,3 +82,96 @@ func TestBatchFormNormalizedMarshal(t *testing.T) {
 		t.Fatalf("round trip corrupted: %s", out)
 	}
 }
+
+// 验证批量权限表单：解析、模式固化为 auto、条目校验与展开
+func TestPermissionBatchFormParseAndExpand(t *testing.T) {
+	raw := `{"mechanism":"SCRAM-SHA-512","items":[
+		{"username":"risk-engine","permission":"read_write","topics":["trade.ods.a","trade.ods.b"],"topic_pattern":"prefixed","group_prefix":"risk-","extras":["describeconfigs"]},
+		{"username":"pay-api","permission":"write","topics":["pay.event"],"topic_pattern":"literal","group_prefix":""}
+	]}`
+	form, err := ParsePermissionGrantForm(raw)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if !form.IsBatch() || form.Mode != ModeAuto {
+		t.Fatalf("IsBatch=%v mode=%q", form.IsBatch(), form.Mode)
+	}
+	if form.Mechanism != "SCRAM-SHA-512" {
+		t.Fatalf("mechanism corrupted: %q", form.Mechanism)
+	}
+	items := form.BatchItems()
+	if len(items) != 2 || items[0].Username != "risk-engine" || items[1].Username != "pay-api" {
+		t.Fatalf("items corrupted: %+v", items)
+	}
+
+	// 展开校验：read_write + describeconfigs 用户每 topic 5 ops
+	//（read+describe / write+describe / describeconfigs），2 topic = 10，group 1 条 = 11
+	riskRules := items[0].ExpandACLs()
+	if len(riskRules) != 2*5+1 {
+		t.Fatalf("risk-engine rules = %d, want 11: %+v", len(riskRules), riskRules)
+	}
+	payRules := items[1].ExpandACLs()
+	if len(payRules) != 1*2 {
+		t.Fatalf("pay-api rules = %d, want 2: %+v", len(payRules), payRules)
+	}
+	hasGroup := false
+	for _, r := range payRules {
+		if r.ResourceType == "group" {
+			hasGroup = true
+		}
+	}
+	if hasGroup {
+		t.Fatalf("write-only user should not have group rules: %+v", payRules)
+	}
+	if items[0].Principal() != "User:risk-engine" {
+		t.Fatalf("principal = %q", items[0].Principal())
+	}
+
+	// Marshal 往返（Submit 规范化存储路径）
+	out, err := json.Marshal(form)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	round, err := ParsePermissionGrantForm(string(out))
+	if err != nil {
+		t.Fatalf("re-parse failed: %v\njson=%s", err, out)
+	}
+	if !round.IsBatch() || len(round.Items) != 2 || round.Items[0].GroupPrefix != "risk-" {
+		t.Fatalf("round trip corrupted: %s", out)
+	}
+}
+
+// 验证批量权限表单的用户重复校验
+func TestPermissionBatchFormRejectsDuplicateUser(t *testing.T) {
+	raw := `{"items":[
+		{"username":"dup-user","permission":"write","topics":["a"]},
+		{"username":"dup-user","permission":"read","topics":["b"],"group_prefix":"g-"}
+	]}`
+	if _, err := ParsePermissionGrantForm(raw); err == nil {
+		t.Fatal("expected duplicate user error, got nil")
+	}
+}
+
+// 验证批量权限表单读权限必须有消费组前缀
+func TestPermissionBatchFormRequiresGroupPrefixOnRead(t *testing.T) {
+	raw := `{"items":[{"username":"reader","permission":"read","topics":["a"],"group_prefix":""}]}`
+	if _, err := ParsePermissionGrantForm(raw); err == nil {
+		t.Fatal("expected group prefix required error, got nil")
+	}
+}
+
+// 验证凭证 JSON 解码兼容新旧格式
+func TestDecodeCredentialJSON(t *testing.T) {
+	// 新格式：数组
+	arr := `[{"username":"u1","password":"p1","mechanism":"SCRAM-SHA-256"},{"username":"u2","password":"p2","mechanism":"SCRAM-SHA-512"}]`
+	creds := decodeCredentialJSON(arr)
+	if len(creds) != 2 || creds[1].Username != "u2" {
+		t.Fatalf("array decode failed: %+v", creds)
+	}
+	// 旧格式：单个对象
+	single := `{"username":"u1","password":"p1","mechanism":"SCRAM-SHA-256"}`
+	creds = decodeCredentialJSON(single)
+	if len(creds) != 1 || creds[0].Username != "u1" {
+		t.Fatalf("single decode failed: %+v", creds)
+	}
+}

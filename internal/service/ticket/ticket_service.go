@@ -184,17 +184,22 @@ func (s *Service) Submit(ctx context.Context, userID int64, username, role strin
 		} else {
 			normalizedForm = string(req.Form)
 		}
-		exists, err := s.scramUserRepo.Exists(ctx, req.ClusterID, form.Username)
-		if err != nil {
-			return nil, fmt.Errorf("检查 SCRAM 用户失败: %w", err)
+		if form.IsBatch() {
+			// 批量：auto 模式，用户存在与否都合法（执行时存在则跳过建用户）
+			title = fmt.Sprintf("批量申请权限: %d 个用户", len(form.Items))
+		} else {
+			exists, err := s.scramUserRepo.Exists(ctx, req.ClusterID, form.Username)
+			if err != nil {
+				return nil, fmt.Errorf("检查 SCRAM 用户失败: %w", err)
+			}
+			if form.Mode == ModeNewUser && exists {
+				return nil, fmt.Errorf("SCRAM 用户 %s 在该集群已存在，请选择已有用户或更换用户名", form.Username)
+			}
+			if form.Mode == ModeExistingUser && !exists {
+				return nil, fmt.Errorf("SCRAM 用户 %s 在该集群不存在", form.Username)
+			}
+			title = fmt.Sprintf("申请权限: %s %s -> %s", form.Username, permissionLabel(form.Permission), strings.Join(form.Topics, ", "))
 		}
-		if form.Mode == ModeNewUser && exists {
-			return nil, fmt.Errorf("SCRAM 用户 %s 在该集群已存在，请选择已有用户或更换用户名", form.Username)
-		}
-		if form.Mode == ModeExistingUser && !exists {
-			return nil, fmt.Errorf("SCRAM 用户 %s 在该集群不存在", form.Username)
-		}
-		title = fmt.Sprintf("申请权限: %s %s -> %s", form.Username, permissionLabel(form.Permission), strings.Join(form.Topics, ", "))
 
 	default:
 		return nil, fmt.Errorf("不支持的工单类型: %s", req.Type)
@@ -409,8 +414,8 @@ func (s *Service) Retry(ctx context.Context, userID int64, username, role string
 	return ticket, nil
 }
 
-// TakeCredential 申请人一次性查看新建 SCRAM 用户的凭证
-func (s *Service) TakeCredential(ctx context.Context, userID int64, username string, ticketID int64) (map[string]string, error) {
+// TakeCredential 申请人一次性查看新建 SCRAM 用户的凭证（单个/批量均返回数组）
+func (s *Service) TakeCredential(ctx context.Context, userID int64, username string, ticketID int64) ([]map[string]string, error) {
 	ticket, err := s.getTicket(ctx, ticketID)
 	if err != nil {
 		return nil, err
@@ -426,9 +431,9 @@ func (s *Service) TakeCredential(ctx context.Context, userID int64, username str
 	if err != nil {
 		return nil, fmt.Errorf("解密凭证失败: %w", err)
 	}
-	var cred credentialData
-	if err := json.Unmarshal([]byte(decrypted), &cred); err != nil {
-		return nil, fmt.Errorf("解析凭证失败: %w", err)
+	creds := decodeCredentialJSON(decrypted)
+	if len(creds) == 0 {
+		return nil, fmt.Errorf("解析凭证失败")
 	}
 
 	// 一次性查看：返回后立即清除
@@ -440,11 +445,29 @@ func (s *Service) TakeCredential(ctx context.Context, userID int64, username str
 	}
 
 	s.audit(ctx, userID, username, "view_ticket_credential", ticket.TicketNo, "查看工单凭证", "success", &ticket.ClusterID)
-	return map[string]string{
-		"username":  cred.Username,
-		"password":  cred.Password,
-		"mechanism": cred.Mechanism,
-	}, nil
+	// 统一返回列表（单个用户也是单元素列表，前端统一按列表渲染）
+	data := make([]map[string]string, 0, len(creds))
+	for _, cred := range creds {
+		data = append(data, map[string]string{
+			"username":  cred.Username,
+			"password":  cred.Password,
+			"mechanism": cred.Mechanism,
+		})
+	}
+	return data, nil
+}
+
+// decodeCredentialJSON 解析加密前的凭证 JSON：新格式为数组，旧格式为单个对象
+func decodeCredentialJSON(decrypted string) []credentialData {
+	var creds []credentialData
+	if err := json.Unmarshal([]byte(decrypted), &creds); err == nil {
+		return creds
+	}
+	var single credentialData
+	if err := json.Unmarshal([]byte(decrypted), &single); err == nil && single.Username != "" {
+		return []credentialData{single}
+	}
+	return nil
 }
 
 // Stats 工单状态统计（普通用户统计自己的，管理员统计全部）
