@@ -312,10 +312,12 @@ func (s *Service) ListUserACLsFromKafka(ctx context.Context, clusterID int64, pr
 	}
 	defer adminClient.Close()
 
-	// 从 Kafka 获取该用户的所有 ACL
+	// 从 Kafka 获取该用户的所有 ACL。
+	// ResourcePatternTypeFilter 必须用 AclPatternMatch（而非 AclPatternAny）：
+	// Any 只匹配 literal 类型，prefixed ACL 会被漏掉（工单申请的 prefixed ACL 因此查不到）。
 	filter := sarama.AclFilter{
 		ResourceType:              sarama.AclResourceAny,
-		ResourcePatternTypeFilter: sarama.AclPatternAny,
+		ResourcePatternTypeFilter: sarama.AclPatternMatch,
 		Principal:                 &principal,
 		Host:                      nil,
 		Operation:                 sarama.AclOperationAny,
@@ -436,10 +438,11 @@ func (s *Service) SyncACLs(ctx context.Context, clusterID int64) error {
 	defer adminClient.Close()
 	logger.Info("SyncACLs: kafka admin client created")
 
-	// 从 Kafka 获取所有 ACL 列表
+	// 从 Kafka 获取所有 ACL 列表。
+	// 同样使用 AclPatternMatch：Any 会漏掉 prefixed ACL，导致每次同步都把 prefixed ACL 当成新增重复插入。
 	filter := sarama.AclFilter{
 		ResourceType:              sarama.AclResourceAny,
-		ResourcePatternTypeFilter: sarama.AclPatternAny,
+		ResourcePatternTypeFilter: sarama.AclPatternMatch,
 		Operation:                 sarama.AclOperationAny,
 		PermissionType:            sarama.AclPermissionAny,
 	}
