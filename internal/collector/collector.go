@@ -19,22 +19,23 @@ import (
 // Collector 数据采集器（独立进程）
 // 负责从 Kafka 集群采集指标并写入 VictoriaMetrics，支持多集群并行采集
 type Collector struct {
-	cfg             *config.Config
-	clusterRepo     repository.ClusterRepository
-	encryptSvc      *encryption.Service
-	monitorSvc      *monitor.Service
-	vmClient        *victoriametrics.Client
-	adminPool       sync.Map // map[int64]*kafka.AdminClient
-	kerberosBaseDir string
-	concurrency     int
-	semaphore       chan struct{}
-	syncInterval    time.Duration
-	stopCh          chan struct{}
-	wg              sync.WaitGroup
+	cfg               *config.Config
+	clusterRepo       repository.ClusterRepository
+	consumerGroupRepo repository.ConsumerGroupRepository
+	encryptSvc        *encryption.Service
+	monitorSvc        *monitor.Service
+	vmClient          *victoriametrics.Client
+	adminPool         sync.Map // map[int64]*kafka.AdminClient
+	kerberosBaseDir   string
+	concurrency       int
+	semaphore         chan struct{}
+	syncInterval      time.Duration
+	stopCh            chan struct{}
+	wg                sync.WaitGroup
 }
 
 // NewCollector 创建 Collector
-func NewCollector(cfg *config.Config, clusterRepo repository.ClusterRepository) *Collector {
+func NewCollector(cfg *config.Config, clusterRepo repository.ClusterRepository, consumerGroupRepo repository.ConsumerGroupRepository) *Collector {
 	var encryptSvc *encryption.Service
 	if cfg.Encryption.Key != "" {
 		var err error
@@ -68,16 +69,17 @@ func NewCollector(cfg *config.Config, clusterRepo repository.ClusterRepository) 
 	logger.Info("Collector config", "concurrency", concurrency, "interval", syncInterval)
 
 	return &Collector{
-		cfg:             cfg,
-		clusterRepo:     clusterRepo,
-		encryptSvc:      encryptSvc,
-		monitorSvc:      monitorSvc,
-		vmClient:        vmClient,
-		kerberosBaseDir: kerberosBaseDir,
-		concurrency:     concurrency,
-		semaphore:       make(chan struct{}, concurrency),
-		syncInterval:    syncInterval,
-		stopCh:          make(chan struct{}),
+		cfg:               cfg,
+		clusterRepo:       clusterRepo,
+		consumerGroupRepo: consumerGroupRepo,
+		encryptSvc:        encryptSvc,
+		monitorSvc:        monitorSvc,
+		vmClient:          vmClient,
+		kerberosBaseDir:   kerberosBaseDir,
+		concurrency:       concurrency,
+		semaphore:         make(chan struct{}, concurrency),
+		syncInterval:      syncInterval,
+		stopCh:            make(chan struct{}),
 	}
 }
 
@@ -210,15 +212,17 @@ func (c *Collector) collectCluster(ctx context.Context, cluster *models.Cluster)
 		partitionDetails = nil
 	}
 
-	// 3. 并行采集 AdminClient 指标 + JMX 指标
+	// 3. 并行采集 AdminClient 指标 + JMX 指标 + 消费组活动
 	var (
-		adminMetrics []victoriametrics.Metric
-		jmxMetrics   []victoriametrics.Metric
-		adminHealthy bool
+		adminMetrics      []victoriametrics.Metric
+		jmxMetrics        []victoriametrics.Metric
+		activityMetrics   []victoriametrics.Metric
+		adminHealthy      bool
+		activityCollected bool
 	)
 	var wg sync.WaitGroup
 
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		adminMetrics, adminHealthy = c.collectAdminMetrics(ctx, cluster, partitionDetails)
@@ -227,7 +231,23 @@ func (c *Collector) collectCluster(ctx context.Context, cluster *models.Cluster)
 		defer wg.Done()
 		jmxMetrics = c.collectJMXMetrics(ctx, cluster, brokerHostMap)
 	}()
+	go func() {
+		defer wg.Done()
+		// 消费组活动（状态机/提交时间/重平衡事件）写入数据库，
+		// 供消费组管理页展示（提交时间/最后活跃/重平衡风暴）
+		if metrics == nil || len(metrics.ConsumerGroups) == 0 {
+			return
+		}
+		if m, err := c.collectConsumerGroupActivity(ctx, cluster, metrics.ConsumerGroups); err != nil {
+			logger.Warn("Failed to collect consumer group activity", "cluster_id", cluster.ClusterID, "error", err)
+		} else {
+			activityMetrics = m
+			activityCollected = true
+		}
+	}()
 	wg.Wait()
+
+	_ = activityCollected // 预留：未采集成功时活动表保留上一轮数据
 
 	// 如果 AdminClient 不健康，记录警告（仍写入 VM，方便监控异常）
 	if !adminHealthy {
@@ -237,6 +257,7 @@ func (c *Collector) collectCluster(ctx context.Context, cluster *models.Cluster)
 
 	// 合并写入 VM（一次 HTTP 请求）
 	all := append(adminMetrics, jmxMetrics...)
+	all = append(all, activityMetrics...)
 	if len(all) == 0 {
 		return 0, nil
 	}

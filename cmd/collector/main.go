@@ -58,6 +58,7 @@ func main() {
 
 	// 初始化 Repository
 	clusterRepo := repository.NewClusterRepository(db)
+	consumerGroupRepo := repository.NewConsumerGroupRepository(db)
 
 	// 初始化主机映射服务（带缓存）
 	hostMappingRepo := repository.NewHostMappingRepository(db)
@@ -67,7 +68,7 @@ func main() {
 	kafka.ClusterHostResolver = hostMappingSvc.ResolveForCluster
 
 	// 创建并启动 Collector
-	c := collector.NewCollector(cfg, clusterRepo)
+	c := collector.NewCollector(cfg, clusterRepo, consumerGroupRepo)
 	if err := c.Start(); err != nil {
 		log.Fatal("Failed to start collector", "error", err)
 	}

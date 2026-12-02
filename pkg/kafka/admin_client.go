@@ -292,6 +292,42 @@ func (c *AdminClient) ListConsumerGroupOffsets(group string, topicPartitions map
 	return c.admin.ListConsumerGroupOffsets(group, topicPartitions)
 }
 
+// DeleteConsumerGroupOffsets 删除消费者组的全部已提交 Offset（组清理第一步）。
+// 仅对 Empty 状态的组有效；活跃组会被 coordinator 拒绝。
+func (c *AdminClient) DeleteConsumerGroupOffsets(group string) error {
+	// 先获取组已提交的全部 topic 分区
+	offsetResp, err := c.admin.ListConsumerGroupOffsets(group, nil)
+	if err != nil {
+		return fmt.Errorf("failed to list group offsets: %w", err)
+	}
+	if len(offsetResp.Blocks) == 0 {
+		return nil // 无已提交 offset，无需删除
+	}
+
+	topicPartitions := make(map[string][]int32, len(offsetResp.Blocks))
+	for topic, partitions := range offsetResp.Blocks {
+		for partition := range partitions {
+			topicPartitions[topic] = append(topicPartitions[topic], partition)
+		}
+	}
+
+	// sarama 只提供单分区删除接口，逐分区调用
+	for topic, partitions := range topicPartitions {
+		for _, partition := range partitions {
+			if err := c.admin.DeleteConsumerGroupOffset(group, topic, partition); err != nil {
+				return fmt.Errorf("failed to delete offset %s[%d]: %w", topic, partition, err)
+			}
+		}
+	}
+	return nil
+}
+
+// DeleteConsumerGroup 删除消费者组（要求组为 Empty 且已无已提交 offset）。
+// 组在删除后进入 Dead 并被 coordinator 清理。
+func (c *AdminClient) DeleteConsumerGroup(group string) error {
+	return c.admin.DeleteConsumerGroup(group)
+}
+
 // DescribeCluster 描述集群
 func (c *AdminClient) DescribeCluster() ([]*sarama.Broker, int32, error) {
 	return c.admin.DescribeCluster()

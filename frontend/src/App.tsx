@@ -23,6 +23,7 @@ const TicketCreate = lazy(() => import('./pages/TicketCreate'))
 const ClusterTopics = lazy(() => import('./pages/ClusterTopics'))
 const ClusterACLs = lazy(() => import('./pages/ClusterACLs'))
 const ClusterMonitor = lazy(() => import('./pages/ClusterMonitor'))
+const ConsumerGroups = lazy(() => import('./pages/ConsumerGroups'))
 
 // 懒加载 fallback
 const LazyFallback = () => (
@@ -84,6 +85,11 @@ function App() {
                     <Route path="/clusters/monitor" element={
                       <RequireRole allowedRoles={['super_admin', 'cluster_admin', 'normal_user']}>
                         <ClusterMonitor />
+                      </RequireRole>
+                    } />
+                    <Route path="/clusters/consumer-groups" element={
+                      <RequireRole allowedRoles={['super_admin', 'cluster_admin', 'normal_user']}>
+                        <ConsumerGroups />
                       </RequireRole>
                     } />
                     {/* 保留独立路由兼容（旧链接仍然可用，跳转到新页面时携带 clusterId 参数） */}

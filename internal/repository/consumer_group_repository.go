@@ -16,12 +16,12 @@ type ConsumerGroupRepository interface {
 	FindByGroup(ctx context.Context, clusterID int64, groupID string) (*models.ConsumerGroupActivity, error)
 	ListByCluster(ctx context.Context, clusterID int64) ([]*models.ConsumerGroupActivity, error)
 	ListAll(ctx context.Context) ([]*models.ConsumerGroupActivity, error)
-	ListStale(ctx context.Context, notSeenSince time.Time, states []string) ([]*models.ConsumerGroupActivity, error)
+	ListStale(ctx context.Context, notActiveSince time.Time, states []string) ([]*models.ConsumerGroupActivity, error)
 	DeleteByCluster(ctx context.Context, clusterID int64) error
 	DeleteByGroup(ctx context.Context, clusterID int64, groupID string) error
-	MarkDeletedGroups(ctx context.Context, clusterID int64, aliveGroups []string) (int64, error)
 	CreateEvent(ctx context.Context, event *models.ConsumerGroupEvent) error
 	ListEvents(ctx context.Context, clusterID int64, groupID string, since time.Time, limit int) ([]*models.ConsumerGroupEvent, error)
+	CountRebalanceEventsSince(ctx context.Context, clusterID int64, since time.Time) (map[string]int64, error)
 	PurgeEventsBefore(ctx context.Context, before time.Time) (int64, error)
 }
 
@@ -72,15 +72,17 @@ func (r *consumerGroupRepository) ListAll(ctx context.Context) ([]*models.Consum
 	return list, err
 }
 
-// ListStale 查询僵尸组候选：超过 notSeenSince 未活跃、且状态在指定列表中（通常为 Empty）
-func (r *consumerGroupRepository) ListStale(ctx context.Context, notSeenSince time.Time, states []string) ([]*models.ConsumerGroupActivity, error) {
+// ListStale 查询僵尸组候选：状态在指定列表中（通常为 Empty）、且距最后提交活跃已超过 notActiveSince。
+// 注意：使用 last_offset_update_at（提交活跃）而非 last_seen_at（采集器最后看到该组的时间，
+// Empty 组也会被每轮刷新），否则无法识别僵尸组。
+func (r *consumerGroupRepository) ListStale(ctx context.Context, notActiveSince time.Time, states []string) ([]*models.ConsumerGroupActivity, error) {
 	query := r.db.WithContext(ctx).
-		Where("last_seen_at < ?", notSeenSince)
+		Where("COALESCE(last_offset_update_at, first_seen_at) < ?", notActiveSince)
 	if len(states) > 0 {
 		query = query.Where("state IN ?", states)
 	}
 	var list []*models.ConsumerGroupActivity
-	err := query.Order("last_seen_at").Find(&list).Error
+	err := query.Order("COALESCE(last_offset_update_at, first_seen_at)").Find(&list).Error
 	return list, err
 }
 
@@ -94,17 +96,6 @@ func (r *consumerGroupRepository) DeleteByGroup(ctx context.Context, clusterID i
 	return r.db.WithContext(ctx).
 		Where("cluster_id = ? AND group_id = ?", clusterID, groupID).
 		Delete(&models.ConsumerGroupActivity{}).Error
-}
-
-// MarkDeletedGroups 将本轮未在集群上观测到的组标记为已删除（连同事件一并清理），返回删除的组数量
-func (r *consumerGroupRepository) MarkDeletedGroups(ctx context.Context, clusterID int64, aliveGroups []string) (int64, error) {
-	query := r.db.WithContext(ctx).
-		Where("cluster_id = ?", clusterID)
-	if len(aliveGroups) > 0 {
-		query = query.Where("group_id NOT IN ?", aliveGroups)
-	}
-	result := query.Delete(&models.ConsumerGroupActivity{})
-	return result.RowsAffected, result.Error
 }
 
 func (r *consumerGroupRepository) CreateEvent(ctx context.Context, event *models.ConsumerGroupEvent) error {
@@ -130,4 +121,26 @@ func (r *consumerGroupRepository) PurgeEventsBefore(ctx context.Context, before 
 		Where("created_at < ?", before).
 		Delete(&models.ConsumerGroupEvent{})
 	return result.RowsAffected, result.Error
+}
+
+// CountRebalanceEventsSince 统计指定时间之后各组的重平衡事件数（SQL 聚合，避免全量拉取）
+func (r *consumerGroupRepository) CountRebalanceEventsSince(ctx context.Context, clusterID int64, since time.Time) (map[string]int64, error) {
+	var rows []struct {
+		GroupID string
+		Count   int64
+	}
+	err := r.db.WithContext(ctx).
+		Model(&models.ConsumerGroupEvent{}).
+		Select("group_id, COUNT(*) as count").
+		Where("cluster_id = ? AND event_type = ? AND created_at >= ?", clusterID, models.GroupEventRebalance, since).
+		Group("group_id").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		result[row.GroupID] = row.Count
+	}
+	return result, nil
 }

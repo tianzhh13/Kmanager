@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -21,6 +22,81 @@ type ConsumerGroupInfo struct {
 	Members  int            `json:"member_count"`
 	TotalLag int64          `json:"total_lag"`
 	Topics   []TopicLagInfo `json:"topics"`
+}
+
+// ConsumerGroupDescription 消费组的完整描述（状态机/成员/协议），
+// 成员含 client-id、host、KIP-345 静态成员标记与分区分配
+type ConsumerGroupDescription struct {
+	GroupID      string               `json:"group_id"`
+	State        string               `json:"state"`
+	ProtocolType string               `json:"protocol_type"`
+	Protocol     string               `json:"protocol"`
+	Members      []ConsumerGroupMember `json:"members"`
+}
+
+// ConsumerGroupMember 消费组成员
+type ConsumerGroupMember struct {
+	MemberID        string             `json:"member_id"`
+	ClientID        string             `json:"client_id"`
+	ClientHost      string             `json:"client_host"`
+	GroupInstanceID string             `json:"group_instance_id"` // KIP-345 静态成员 ID（空为动态成员）
+	IsStatic        bool               `json:"is_static"`
+	Assignment      map[string][]int32 `json:"assignment"` // topic -> partitions
+}
+
+// GetConsumerGroupDescriptions 批量获取消费组完整描述
+func (s *KafkaExporterService) GetConsumerGroupDescriptions(ctx context.Context, clusterID int64, groupIDs []string) (map[string]*ConsumerGroupDescription, error) {
+	if len(groupIDs) == 0 {
+		return map[string]*ConsumerGroupDescription{}, nil
+	}
+
+	adminClient, err := s.getAdminClient(ctx, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	defer adminClient.Close()
+
+	descs, err := adminClient.DescribeConsumerGroups(groupIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to describe consumer groups: %w", err)
+	}
+
+	result := make(map[string]*ConsumerGroupDescription, len(descs))
+	for _, d := range descs {
+		if d.ErrorCode != 0 {
+			continue
+		}
+		desc := &ConsumerGroupDescription{
+			GroupID:      d.GroupId,
+			State:        d.State,
+			ProtocolType: d.ProtocolType,
+			Protocol:     d.Protocol,
+			Members:      make([]ConsumerGroupMember, 0, len(d.Members)),
+		}
+		for memberID, m := range d.Members {
+			member := ConsumerGroupMember{
+				MemberID:   memberID,
+				ClientID:   m.ClientId,
+				ClientHost: m.ClientHost,
+				Assignment: make(map[string][]int32),
+			}
+			if m.GroupInstanceId != nil && *m.GroupInstanceId != "" {
+				member.GroupInstanceID = *m.GroupInstanceId
+				member.IsStatic = true
+			}
+			if assignment, err := m.GetMemberAssignment(); err == nil && assignment != nil {
+				for topic, partitions := range assignment.Topics {
+					sorted := append([]int32(nil), partitions...)
+					// 排序保证展示与指纹稳定
+					sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+					member.Assignment[topic] = sorted
+				}
+			}
+			desc.Members = append(desc.Members, member)
+		}
+		result[d.GroupId] = desc
+	}
+	return result, nil
 }
 
 // TopicLagInfo Topic 级别的 Lag 信息

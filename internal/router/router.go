@@ -16,6 +16,7 @@ import (
 	"kafka-management-platform/internal/service/audit"
 	"kafka-management-platform/internal/service/auth"
 	"kafka-management-platform/internal/service/cluster"
+	"kafka-management-platform/internal/service/consumergroup"
 	"kafka-management-platform/internal/service/dashboard"
 	"kafka-management-platform/internal/service/hostmapping"
 	"kafka-management-platform/internal/service/message"
@@ -105,6 +106,10 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	dashboardSvc := dashboard.NewService(clusterRepo, topicRepo, userRepo, monitorSvc)
 	ticketSvc := ticket.NewService(ticketRepo, clusterRepo, scramUserRepo, clusterUserRepo, userRepo, permissionSvc, auditSvc, encryptionSvc, topicSvc, scramSvc, aclSvc)
 
+	// 消费组管理（Lag 数据复用 monitor 服务）
+	consumerGroupActivityRepo := repository.NewConsumerGroupRepository(db)
+	consumerGroupSvc := consumergroup.NewService(clusterRepo, consumerGroupActivityRepo, monitorSvc, encryptionSvc, kerberosBaseDir)
+
 	// 初始化 Token 黑名单缓存（内存 + 数据库双写）
 	memoryCache := cache.NewMemoryCache(24 * time.Hour)
 	tokenBlacklistCache := cache.NewTokenBlacklistCache(memoryCache)
@@ -129,6 +134,7 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	scramUserHandler := handler.NewScramUserHandler(scramSvc)
 	dashboardHandler := handler.NewDashboardHandler(dashboardSvc)
 	ticketHandler := handler.NewTicketHandler(ticketSvc)
+	consumerGroupHandler := handler.NewConsumerGroupHandler(consumerGroupSvc)
 
 	// 初始化中间件
 	permissionMiddleware := middleware.NewPermissionMiddleware(permissionSvc)
@@ -279,6 +285,19 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 				tickets.POST("/:id/cancel", ticketHandler.Cancel)
 				tickets.POST("/:id/retry", ticketHandler.Retry)
 				tickets.POST("/:id/credentials", ticketHandler.TakeCredential)
+			}
+
+			// 消费组管理路由（成员详情/状态机时间线/僵尸组识别/清理）
+			consumerGroups := authenticated.Group("/consumer-groups")
+			{
+				consumerGroups.GET("", clusterPermissionMiddleware.RequireClusterAccess(), consumerGroupHandler.ListConsumerGroups)
+				// 僵尸组列表（cluster_id 可选：0 表示全部集群；无 cluster_id 时跳过集群权限校验）
+				consumerGroups.GET("/stale", consumerGroupHandler.ListStaleGroups)
+				// 以下路由含 :groupId，需在 /stale 之后注册避免参数冲突
+				consumerGroups.GET("/:groupId", clusterPermissionMiddleware.RequireClusterAccess(), consumerGroupHandler.GetConsumerGroup)
+				consumerGroups.GET("/:groupId/timeline", clusterPermissionMiddleware.RequireClusterAccess(), consumerGroupHandler.GetGroupTimeline)
+				// 清理僵尸组（写操作，需集群写权限；service 内再校验组为 Empty）
+				consumerGroups.DELETE("/:groupId", clusterPermissionMiddleware.RequireClusterWriteAccess(), consumerGroupHandler.DeleteConsumerGroup)
 			}
 
 			// 监控路由

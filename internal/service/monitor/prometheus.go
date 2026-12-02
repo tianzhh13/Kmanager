@@ -154,6 +154,12 @@ func (s *Service) GetConsumerGroupInfo(ctx context.Context, clusterID int64, gro
 	return s.kafkaExporter.GetConsumerGroupInfo(ctx, clusterID, groupID)
 }
 
+// GetConsumerGroupDescriptions 获取消费组的完整描述（状态/成员/协议），
+// 供 collector 做状态机与成员变更检测使用
+func (s *Service) GetConsumerGroupDescriptions(ctx context.Context, clusterID int64, groupIDs []string) (map[string]*ConsumerGroupDescription, error) {
+	return s.kafkaExporter.GetConsumerGroupDescriptions(ctx, clusterID, groupIDs)
+}
+
 // GetTopicPartitionCount 获取 Topic 分区数
 func (s *Service) GetTopicPartitionCount(ctx context.Context, clusterID int64) (map[string]int32, error) {
 	return s.kafkaExporter.GetTopicPartitionCount(ctx, clusterID)
