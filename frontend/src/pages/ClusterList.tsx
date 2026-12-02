@@ -337,8 +337,8 @@ const ClusterList: React.FC = () => {
                 </div>
                 <div className="cluster-card-tags">
                   <LabelTag
-                    text={cluster.status === 'active' ? 'ACTIVE' : 'DISABLED'}
-                    color={cluster.status === 'active' ? 'green' : 'orange'}
+                    text={health === 'error' ? 'UNREACHABLE' : cluster.status === 'active' ? 'ACTIVE' : 'DISABLED'}
+                    color={health === 'error' ? 'red' : cluster.status === 'active' ? 'green' : 'orange'}
                   />
                   <LabelTag
                     text={cluster.auth_type === 'none' ? 'NONE' : cluster.auth_type === 'plaintext' ? 'PLAIN' : cluster.auth_type?.toUpperCase() || 'NONE'}

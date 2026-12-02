@@ -494,7 +494,7 @@ const TicketCenter: React.FC = () => {
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             {canCancel && <Button onClick={() => handleCancel(detail.ticket_id)} loading={actionLoading}>撤回</Button>}
             {canRetry && <Button onClick={() => handleRetry(detail.ticket_id)} loading={actionLoading}>重试</Button>}
-            {canViewCredential && <Button type="primary" ghost onClick={() => handleTakeCredential(detail.ticket_id)} loading={actionLoading}>查看凭证</Button>}
+            {canViewCredential && <Button type="primary" onClick={() => handleTakeCredential(detail.ticket_id)} loading={actionLoading}>查看凭证</Button>}
             {canApprove && <Button danger onClick={() => setRejectModal({ open: true, remark: '' })} loading={actionLoading}>驳回</Button>}
             {canApprove && <Button type="primary" onClick={() => handleApprove(detail.ticket_id)} loading={actionLoading}>审批通过</Button>}
           </div>
