@@ -168,8 +168,10 @@ func (h *ClusterHandler) GetCluster(c *gin.Context) {
 	}
 
 	// 附加 stats 字段（broker_count / topic_count / health_status）
-	healthStatus := h.monitorSvc.GetClustersHealthStatus(c.Request.Context(), []int64{clusterID})
-	brokerCounts := h.monitorSvc.GetBrokerCountByCluster(c.Request.Context(), []int64{clusterID})
+	// AdminClient 兜底只查一次，两个字段共用（与 ListClusters 同逻辑，避免重复直连）
+	adminCounts := h.monitorSvc.GetAdminClientBrokerCounts(c.Request.Context(), []int64{clusterID})
+	healthStatus := h.monitorSvc.GetClustersHealthStatus(c.Request.Context(), []int64{clusterID}, adminCounts)
+	brokerCounts := h.monitorSvc.GetBrokerCountByCluster(c.Request.Context(), []int64{clusterID}, adminCounts)
 	topicCounts, _ := h.clusterSvc.GetTopicCountByCluster(c.Request.Context())
 
 	type clusterWithStats struct {
@@ -239,11 +241,13 @@ func (h *ClusterHandler) ListClusters(c *gin.Context) {
 			clusterIDs[i] = cl.ClusterID
 		}
 
-		// 并发获取 VM 数据
-		healthStatus := h.monitorSvc.GetClustersHealthStatus(c.Request.Context(), clusterIDs)
-		brokerCounts := h.monitorSvc.GetBrokerCountByCluster(c.Request.Context(), clusterIDs)
+		// AdminClient 兜底结果只查一次，健康状态与 broker 计数共用，
+		// 避免重复直连（对下线集群各等一次超时会拖满整个接口）
+		adminCounts := h.monitorSvc.GetAdminClientBrokerCounts(c.Request.Context(), clusterIDs)
+		healthStatus := h.monitorSvc.GetClustersHealthStatus(c.Request.Context(), clusterIDs, adminCounts)
+		brokerCounts := h.monitorSvc.GetBrokerCountByCluster(c.Request.Context(), clusterIDs, adminCounts)
 
-		// 获取 per-cluster topic count
+		// 获取 per-cluster topic count（数据库已有同步数据，按 cluster 归组即可）
 		topicCounts, _ := h.clusterSvc.GetTopicCountByCluster(c.Request.Context())
 
 		// 附加到响应

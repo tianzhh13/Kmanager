@@ -735,6 +735,12 @@ var dashboardVMCache = cache.NewMemoryCache(30 * time.Second)
 
 const dashboardVMCacheKey = "monitor:dashboard_vm_data"
 
+// adminBrokerCountsCache AdminClient 兜底 broker 计数缓存（15s TTL）。
+// 连不上的集群也按 0 缓存，避免接口轮询反复等待坏集群超时
+var adminBrokerCountsCache = cache.NewMemoryCache(15 * time.Second)
+
+const adminBrokerCountsCacheKey = "monitor:admin_broker_counts"
+
 // GetDashboardVMData 获取 Dashboard 所需的 VM 聚合数据
 // 一次调用内并发查 6 组 PromQL，30s 内存缓存
 func (s *Service) GetDashboardVMData(ctx context.Context, clusterIDs []int64) *DashboardVMData {
@@ -866,7 +872,9 @@ func (s *Service) GetDashboardVMData(ctx context.Context, clusterIDs []int64) *D
 }
 
 // GetClustersHealthStatus 批量获取集群健康状态（供 Cluster Handler 复用）
-func (s *Service) GetClustersHealthStatus(ctx context.Context, clusterIDs []int64) map[int64]string {
+// adminBrokerCounts 可选：若调用方已获取 AdminClient 兜底结果则传入复用，
+// 避免与 GetBrokerCountByCluster 重复直连同一批集群（死集群会各等满超时）
+func (s *Service) GetClustersHealthStatus(ctx context.Context, clusterIDs []int64, adminBrokerCounts ...map[int64]int) map[int64]string {
 	result := make(map[int64]string, len(clusterIDs))
 
 	if s.vmClient != nil && s.vmClient.IsEnabled() {
@@ -882,35 +890,42 @@ func (s *Service) GetClustersHealthStatus(ctx context.Context, clusterIDs []int6
 		}
 	}
 
-// VM 未覆盖或返回 unknown 的集群，用 AdminClient 补充
-		// 如果 AdminClient 能连上说明集群可达 → healthy
-		// 如果 AdminClient 连不上（如认证变更后）→ error
-		needFallback := false
+	// VM 未覆盖或返回 unknown 的集群，用 AdminClient 补充
+	// 如果 AdminClient 能连上说明集群可达 → healthy
+	// 如果 AdminClient 连不上（如认证变更后）→ error
+	needFallback := false
+	for _, id := range clusterIDs {
+		if result[id] == "" || result[id] == "unknown" {
+			needFallback = true
+			break
+		}
+	}
+	if needFallback {
+		var adminCounts map[int64]int
+		if len(adminBrokerCounts) > 0 && adminBrokerCounts[0] != nil {
+			adminCounts = adminBrokerCounts[0]
+		} else {
+			adminCounts = s.GetAdminClientBrokerCounts(ctx, clusterIDs)
+		}
 		for _, id := range clusterIDs {
 			if result[id] == "" || result[id] == "unknown" {
-				needFallback = true
-				break
-			}
-		}
-		if needFallback {
-			adminCounts := s.GetAdminClientBrokerCounts(ctx, clusterIDs)
-			for _, id := range clusterIDs {
-				if result[id] == "" || result[id] == "unknown" {
-					if _, ok := adminCounts[id]; ok {
-						result[id] = "healthy"
-					} else {
-						// AdminClient 连不上 → 标记为 error（不健康）
-						result[id] = "error"
-					}
+				if _, ok := adminCounts[id]; ok {
+					result[id] = "healthy"
+				} else {
+					// AdminClient 连不上 → 标记为 error（不健康）
+					result[id] = "error"
 				}
 			}
 		}
+	}
 
 	return result
 }
 
 // GetAdminClientBrokerCounts 通过 AdminClient 直接查询各集群的 broker 数量
-// 不依赖 VM，当 VM 不可达时作为兜底数据源
+// 不依赖 VM，当 VM 不可达时作为兜底数据源。
+// 有结果缓存（15s TTL）：同一批集群的多个调用方（健康状态/broker 数）共享一次直连，
+// 避免对下线集群重复等待超时拖垮 dashboard / 集群列表接口
 func (s *Service) GetAdminClientBrokerCounts(ctx context.Context, clusterIDs []int64) map[int64]int {
 	result := make(map[int64]int, len(clusterIDs))
 
@@ -918,11 +933,35 @@ func (s *Service) GetAdminClientBrokerCounts(ctx context.Context, clusterIDs []i
 		clusterID int64
 		count     int
 	}
-	ch := make(chan brokerResult, len(clusterIDs))
 
+	// 尝试命中缓存
+	missing := make([]int64, 0, len(clusterIDs))
+	cachedCounts := make(map[int64]int, len(clusterIDs))
+	if cached, err := adminBrokerCountsCache.Get(ctx, adminBrokerCountsCacheKey); err == nil && cached != nil {
+		if data, ok := cached.([]byte); ok {
+			_ = json.Unmarshal(data, &cachedCounts)
+		}
+	}
 	for _, id := range clusterIDs {
+		if c, ok := cachedCounts[id]; ok {
+			if c > 0 {
+				result[id] = c
+			}
+			continue
+		}
+		missing = append(missing, id)
+	}
+
+	if len(missing) == 0 {
+		return result
+	}
+
+	ch := make(chan brokerResult, len(missing))
+	for _, id := range missing {
 		go func(clusterID int64) {
-			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			// 收紧 per-cluster 超时：下线集群（TCP 不通）10s 即可判定，
+			// 不让单个坏集群拖满整个接口的等待时间
+			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			meta, err := s.kafkaExporter.GetClusterMetadata(cctx, clusterID)
 			if err == nil && meta != nil {
@@ -933,12 +972,30 @@ func (s *Service) GetAdminClientBrokerCounts(ctx context.Context, clusterIDs []i
 		}(id)
 	}
 
-	for i := 0; i < len(clusterIDs); i++ {
+	newCounts := make(map[int64]int, len(missing))
+	for i := 0; i < len(missing); i++ {
 		r := <-ch
 		if r.count > 0 {
 			result[r.clusterID] = r.count
+			newCounts[r.clusterID] = r.count
+		} else {
+			// 连不上的集群也缓存（记 0），短期内不再重复直连
+			newCounts[r.clusterID] = 0
 		}
 	}
+
+	// 合并写回缓存（与此前缓存内容取并集，仅刷新本次查询的集群）
+	merged := make(map[int64]int, len(cachedCounts)+len(newCounts))
+	for k, v := range cachedCounts {
+		merged[k] = v
+	}
+	for k, v := range newCounts {
+		merged[k] = v
+	}
+	if data, err := json.Marshal(merged); err == nil {
+		_ = adminBrokerCountsCache.Set(ctx, adminBrokerCountsCacheKey, data, 0)
+	}
+
 	return result
 }
 
@@ -950,7 +1007,7 @@ func (s *Service) GetAdminClientPartitionCounts(ctx context.Context, clusterIDs 
 
 	for _, id := range clusterIDs {
 		go func(clusterID int64) {
-			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			partitionCount, err := s.GetTopicPartitionCount(cctx, clusterID)
 			if err != nil {
@@ -982,7 +1039,7 @@ func (s *Service) GetAdminClientConsumerGroupStats(ctx context.Context, clusterI
 
 	for _, id := range clusterIDs {
 		go func(clusterID int64) {
-			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			defer cancel()
 			groups, err := s.GetConsumerGroupLags(cctx, clusterID)
 			if err != nil {
@@ -1006,7 +1063,8 @@ func (s *Service) GetAdminClientConsumerGroupStats(ctx context.Context, clusterI
 }
 
 // GetBrokerCountByCluster 批量获取集群 broker 数量
-func (s *Service) GetBrokerCountByCluster(ctx context.Context, clusterIDs []int64) map[int64]int {
+// adminCounts 可选：若调用方已获取 AdminClient 兜底结果则传入复用
+func (s *Service) GetBrokerCountByCluster(ctx context.Context, clusterIDs []int64, adminCountsOpt ...map[int64]int) map[int64]int {
 	result := make(map[int64]int, len(clusterIDs))
 
 	if s.vmClient != nil && s.vmClient.IsEnabled() {
@@ -1022,7 +1080,12 @@ func (s *Service) GetBrokerCountByCluster(ctx context.Context, clusterIDs []int6
 
 	// VM 没覆盖到的集群，用 AdminClient 直连补充
 	if len(result) < len(clusterIDs) {
-		adminCounts := s.GetAdminClientBrokerCounts(ctx, clusterIDs)
+		var adminCounts map[int64]int
+		if len(adminCountsOpt) > 0 && adminCountsOpt[0] != nil {
+			adminCounts = adminCountsOpt[0]
+		} else {
+			adminCounts = s.GetAdminClientBrokerCounts(ctx, clusterIDs)
+		}
 		for _, id := range clusterIDs {
 			if _, ok := result[id]; !ok {
 				if ac, ok2 := adminCounts[id]; ok2 {

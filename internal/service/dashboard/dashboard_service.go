@@ -1,17 +1,18 @@
 package dashboard
 
 import (
-		"context"
-		"encoding/json"
-		"fmt"
-		"time"
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"time"
 
-		"kafka-management-platform/internal/cache"
-		"kafka-management-platform/internal/logger"
-		"kafka-management-platform/internal/models"
-		"kafka-management-platform/internal/repository"
-		"kafka-management-platform/internal/service/monitor"
-	)
+	"kafka-management-platform/internal/cache"
+	"kafka-management-platform/internal/logger"
+	"kafka-management-platform/internal/models"
+	"kafka-management-platform/internal/repository"
+	"kafka-management-platform/internal/service/monitor"
+)
 
 // OverviewResponse Dashboard 概览响应
 type OverviewResponse struct {
@@ -176,37 +177,54 @@ details := make([]ConsumerGroupDetail, len(vmData.CGDetails))
 
 	// 2.1 如果 VM 无数据或数据不完整，通过 AdminClient 补充
 	// 只要 VM 的 broker/partition/CG 任一为空就触发 AdminClient 兜底
+	// 三组兜底并行执行（每组内部对集群也是并行的，含 10~12s per-cluster 超时），
+	// 避免下线集群把串行等待叠加到超过前端 30s 超时
 	needAdminClientFallback := resp.BrokersOnline == nil || resp.PartitionsTotal == nil || resp.ConsumerGroups == nil
 	var adminClientBrokerCounts map[int64]int
 	if needAdminClientFallback {
+		var wg sync.WaitGroup
+
 		// Broker 兜底
 		if resp.BrokersOnline == nil {
-			adminClientBrokerCounts = s.monitorSvc.GetAdminClientBrokerCounts(ctx, clusterIDs)
-			totalBrokers := 0
-			for _, bc := range adminClientBrokerCounts {
-				totalBrokers += bc
-			}
-			if totalBrokers > 0 {
-				resp.BrokersOnline = &totalBrokers
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				adminClientBrokerCounts = s.monitorSvc.GetAdminClientBrokerCounts(ctx, clusterIDs)
+				totalBrokers := 0
+				for _, bc := range adminClientBrokerCounts {
+					totalBrokers += bc
+				}
+				if totalBrokers > 0 {
+					resp.BrokersOnline = &totalBrokers
+				}
+			}()
 		}
 		// Partition 兜底
 		if resp.PartitionsTotal == nil {
-			partitionCount := s.monitorSvc.GetAdminClientPartitionCounts(ctx, clusterIDs)
-			if partitionCount > 0 {
-				resp.PartitionsTotal = &partitionCount
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				partitionCount := s.monitorSvc.GetAdminClientPartitionCounts(ctx, clusterIDs)
+				if partitionCount > 0 {
+					resp.PartitionsTotal = &partitionCount
+				}
+			}()
 		}
 		// Consumer Group 兜底
 		if resp.ConsumerGroups == nil {
-			cgTotal, cgLag := s.monitorSvc.GetAdminClientConsumerGroupStats(ctx, clusterIDs)
-			if cgTotal > 0 || cgLag > 0 {
-				resp.ConsumerGroups = &ConsumerGroupStats{
-					Total:    cgTotal,
-					TotalLag: cgLag,
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cgTotal, cgLag := s.monitorSvc.GetAdminClientConsumerGroupStats(ctx, clusterIDs)
+				if cgTotal > 0 || cgLag > 0 {
+					resp.ConsumerGroups = &ConsumerGroupStats{
+						Total:    cgTotal,
+						TotalLag: cgLag,
+					}
 				}
-			}
+			}()
 		}
+		wg.Wait()
 	}
 
 	// 3. Per-cluster topic count
