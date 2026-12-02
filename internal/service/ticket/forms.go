@@ -416,13 +416,16 @@ func (f *PermissionGrantForm) BatchItems() []*PermissionGrantItem {
 func (i *PermissionGrantItem) ExpandACLs() []*ACLRule {
 	rules := make([]*ACLRule, 0)
 
-	// Topic 维度
+	// Topic 维度（去重：read_write 时 describe 不应出现两次）
 	topicOps := make([]string, 0)
 	if i.hasRead() {
 		topicOps = append(topicOps, "read", "describe")
 	}
 	if i.hasWrite() {
-		topicOps = append(topicOps, "write", "describe")
+		topicOps = append(topicOps, "write")
+		if !i.hasRead() {
+			topicOps = append(topicOps, "describe")
+		}
 	}
 	if i.hasExtra(ExtraDescribeConfigs) {
 		topicOps = append(topicOps, "describeconfigs")

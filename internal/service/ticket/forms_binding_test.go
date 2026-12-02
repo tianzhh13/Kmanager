@@ -104,11 +104,21 @@ func TestPermissionBatchFormParseAndExpand(t *testing.T) {
 		t.Fatalf("items corrupted: %+v", items)
 	}
 
-	// 展开校验：read_write + describeconfigs 用户每 topic 5 ops
-	//（read+describe / write+describe / describeconfigs），2 topic = 10，group 1 条 = 11
+	// 展开校验：read_write + describeconfigs 用户每 topic 4 ops
+	//（read / write / describe 只授予一次 / describeconfigs），2 topic = 8，group 1 条 = 9
 	riskRules := items[0].ExpandACLs()
-	if len(riskRules) != 2*5+1 {
-		t.Fatalf("risk-engine rules = %d, want 11: %+v", len(riskRules), riskRules)
+	if len(riskRules) != 2*4+1 {
+		t.Fatalf("risk-engine rules = %d, want 9: %+v", len(riskRules), riskRules)
+	}
+	// describe 不得重复授予
+	describeCount := 0
+	for _, r := range riskRules {
+		if r.ResourceType == "topic" && r.Operation == "describe" {
+			describeCount++
+		}
+	}
+	if describeCount != 2 { // 每个 topic 一条
+		t.Fatalf("topic describe rules = %d, want 2 (one per topic): %+v", describeCount, riskRules)
 	}
 	payRules := items[1].ExpandACLs()
 	if len(payRules) != 1*2 {

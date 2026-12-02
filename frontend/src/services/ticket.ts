@@ -167,9 +167,13 @@ export function expandACLPreview(form: PermissionGrantForm): ACLPreviewRule[] {
   const hasRead = form.permission === 'read' || form.permission === 'read_write'
   const hasWrite = form.permission === 'write' || form.permission === 'read_write'
 
+  // 与后端 ExpandACLs 保持一致：describe 随读/写授予一次，不重复
   const topicOps: string[] = []
   if (hasRead) topicOps.push('read', 'describe')
-  if (hasWrite) topicOps.push('write', 'describe')
+  if (hasWrite) {
+    topicOps.push('write')
+    if (!hasRead) topicOps.push('describe')
+  }
   if (form.extras?.includes('describeconfigs')) topicOps.push('describeconfigs')
 
   for (const topic of form.topics) {
