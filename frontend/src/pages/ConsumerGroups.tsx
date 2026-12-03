@@ -257,7 +257,7 @@ const ConsumerGroups: React.FC = () => {
     <Select
       value={selectedClusterId ?? undefined}
       loading={clusters.length === 0}
-      style={{ width: 220 }}
+      className="consumer-groups-cluster-select"
       placeholder="选择集群"
       onChange={(v) => { setSelectedClusterId(v); setPage(1); setDetailGroup(null) }}
       options={clusters.map((c) => ({ value: c.cluster_id, label: c.cluster_name }))}
@@ -272,8 +272,8 @@ const ConsumerGroups: React.FC = () => {
             <h1>消费组管理</h1>
             <div className="page-accent-line" />
           </div>
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-            {clusterSelect}
+          <div className="page-header-actions consumer-groups-actions">
+            <div className="consumer-groups-cluster-field">{clusterSelect}</div>
             <Button icon={<SyncOutlined />} onClick={loadGroups} loading={loading}>刷新</Button>
             <Button
               icon={<ClockCircleOutlined />}

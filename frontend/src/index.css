@@ -218,6 +218,68 @@ body {
   flex-wrap: wrap;
 }
 
+.page-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.consumer-groups-actions {
+  display: grid;
+  flex: 1 1 480px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.consumer-groups-cluster-field {
+  min-width: 0;
+}
+
+.consumer-groups-cluster-select {
+  width: 100%;
+  min-width: 0;
+}
+
+.consumer-groups-actions .ant-btn {
+  width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .page-header-row {
+    align-items: flex-start;
+  }
+
+  .page-header-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .consumer-groups-actions {
+    flex-basis: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .consumer-groups-cluster-field {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 480px) {
+  .consumer-groups-actions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .consumer-groups-actions .ant-btn {
+    white-space: normal;
+  }
+}
+
 /* --- Layout Styles --- */
 .app-layout {
   min-height: 100dvh;
