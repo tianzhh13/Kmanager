@@ -46,8 +46,11 @@ type SyncWorkerConfig struct {
 
 // CollectorConfig 独立数据采集器配置
 type CollectorConfig struct {
-	Concurrency int `mapstructure:"concurrency"` // 并发采集集群数，默认 10
-	Interval    int `mapstructure:"interval"`    // 采集间隔，单位秒，默认 30
+	Concurrency  int `mapstructure:"concurrency"`   // 并发采集集群数，默认 10
+	Interval     int `mapstructure:"interval"`      // 采集间隔，单位秒，默认 30
+	AdminTimeout int `mapstructure:"admin_timeout"` // Kafka Admin 阶段超时，单位秒，默认 30
+	JMXTimeout   int `mapstructure:"jmx_timeout"`   // JMX 阶段超时，单位秒，默认 15
+	WriteTimeout int `mapstructure:"write_timeout"` // VictoriaMetrics 写入超时，单位秒，默认 15
 }
 
 // ServerConfig 服务器配置
@@ -140,6 +143,11 @@ func Load() (*Config, error) {
 	return &cfg, nil
 }
 
+// LoadedConfigFile 返回当前实际加载的配置文件路径。
+func LoadedConfigFile() string {
+	return viper.ConfigFileUsed()
+}
+
 // setDefaults 设置默认配置
 func setDefaults() {
 	// 服务器默认配置
@@ -190,6 +198,9 @@ func setDefaults() {
 	// Collector 默认配置
 	viper.SetDefault("collector.concurrency", 10)
 	viper.SetDefault("collector.interval", 30)
+	viper.SetDefault("collector.admin_timeout", 30)
+	viper.SetDefault("collector.jmx_timeout", 15)
+	viper.SetDefault("collector.write_timeout", 15)
 
 	// Session 默认配置
 	viper.SetDefault("session.idle_timeout", 15) // 15 分钟

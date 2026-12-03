@@ -1,10 +1,12 @@
-﻿package handler
+package handler
 
 import (
+	"context"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"kafka-management-platform/internal/middleware"
 	"kafka-management-platform/internal/models"
@@ -168,12 +170,8 @@ func (h *ClusterHandler) GetCluster(c *gin.Context) {
 	}
 
 	// 附加 stats 字段（broker_count / topic_count / health_status）
-	// AdminClient 兜底只查一次，两个字段共用（与 ListClusters 同逻辑，避免重复直连）
-	adminCounts := h.monitorSvc.GetAdminClientBrokerCounts(c.Request.Context(), []int64{clusterID})
-	healthStatus := h.monitorSvc.GetClustersHealthStatus(c.Request.Context(), []int64{clusterID}, adminCounts)
-	brokerCounts := h.monitorSvc.GetBrokerCountByCluster(c.Request.Context(), []int64{clusterID}, adminCounts)
+	stats := h.monitorSvc.GetClusterStats(c.Request.Context(), []int64{clusterID})
 	topicCounts, _ := h.clusterSvc.GetTopicCountByCluster(c.Request.Context())
-
 	type clusterWithStats struct {
 		*models.Cluster
 		BrokerCount  *int   `json:"broker_count"`
@@ -182,16 +180,18 @@ func (h *ClusterHandler) GetCluster(c *gin.Context) {
 	}
 
 	resp := clusterWithStats{Cluster: result}
-	if bc, ok := brokerCounts[clusterID]; ok {
+	if bc, ok := stats.BrokerCounts[clusterID]; ok {
 		resp.BrokerCount = &bc
 	}
 	if tc, ok := topicCounts[clusterID]; ok {
 		resp.TopicCount = &tc
-	}
-	if hs, ok := healthStatus[clusterID]; ok {
-		resp.HealthStatus = hs
 	} else {
-		resp.HealthStatus = "unknown"
+		zero := int64(0)
+		resp.TopicCount = &zero
+	}
+	resp.HealthStatus = string(result.HealthStatus)
+	if resp.HealthStatus == "" {
+		resp.HealthStatus = string(models.ClusterHealthUnknown)
 	}
 
 	c.JSON(200, resp)
@@ -241,14 +241,13 @@ func (h *ClusterHandler) ListClusters(c *gin.Context) {
 			clusterIDs[i] = cl.ClusterID
 		}
 
-		// AdminClient 兜底结果只查一次，健康状态与 broker 计数共用，
-		// 避免重复直连（对下线集群各等一次超时会拖满整个接口）
-		adminCounts := h.monitorSvc.GetAdminClientBrokerCounts(c.Request.Context(), clusterIDs)
-		healthStatus := h.monitorSvc.GetClustersHealthStatus(c.Request.Context(), clusterIDs, adminCounts)
-		brokerCounts := h.monitorSvc.GetBrokerCountByCluster(c.Request.Context(), clusterIDs, adminCounts)
+		// Handler 级总预算，确保统计超时后仍在前端 30s 超时前返回部分结果。
+		statsCtx, cancelStats := context.WithTimeout(c.Request.Context(), 25*time.Second)
+		defer cancelStats()
 
-		// 获取 per-cluster topic count（数据库已有同步数据，按 cluster 归组即可）
-		topicCounts, _ := h.clusterSvc.GetTopicCountByCluster(c.Request.Context())
+		// Topic 数据来自数据库，先取出，远程 Kafka 查询失败不会丢掉这一列。
+		topicCounts, _ := h.clusterSvc.GetTopicCountByCluster(statsCtx)
+		stats := h.monitorSvc.GetClusterStats(statsCtx, clusterIDs)
 
 		// 附加到响应
 		type clusterWithStats struct {
@@ -261,16 +260,20 @@ func (h *ClusterHandler) ListClusters(c *gin.Context) {
 		result := make([]clusterWithStats, len(clusters))
 		for i, cl := range clusters {
 			item := clusterWithStats{Cluster: cl}
-			if bc, ok := brokerCounts[cl.ClusterID]; ok {
+			if bc, ok := stats.BrokerCounts[cl.ClusterID]; ok {
+
 				item.BrokerCount = &bc
 			}
 			if tc, ok := topicCounts[cl.ClusterID]; ok {
 				item.TopicCount = &tc
-			}
-			if hs, ok := healthStatus[cl.ClusterID]; ok {
-				item.HealthStatus = hs
 			} else {
-				item.HealthStatus = "unknown"
+				zero := int64(0)
+				item.TopicCount = &zero
+			}
+
+			item.HealthStatus = string(cl.HealthStatus)
+			if item.HealthStatus == "" {
+				item.HealthStatus = string(models.ClusterHealthUnknown)
 			}
 			result[i] = item
 		}

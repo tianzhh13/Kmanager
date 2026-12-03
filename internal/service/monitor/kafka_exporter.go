@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"kafka-management-platform/internal/logger"
 	"kafka-management-platform/internal/repository"
@@ -27,10 +29,10 @@ type ConsumerGroupInfo struct {
 // ConsumerGroupDescription 消费组的完整描述（状态机/成员/协议），
 // 成员含 client-id、host、KIP-345 静态成员标记与分区分配
 type ConsumerGroupDescription struct {
-	GroupID      string               `json:"group_id"`
-	State        string               `json:"state"`
-	ProtocolType string               `json:"protocol_type"`
-	Protocol     string               `json:"protocol"`
+	GroupID      string                `json:"group_id"`
+	State        string                `json:"state"`
+	ProtocolType string                `json:"protocol_type"`
+	Protocol     string                `json:"protocol"`
 	Members      []ConsumerGroupMember `json:"members"`
 }
 
@@ -54,9 +56,10 @@ func (s *KafkaExporterService) GetConsumerGroupDescriptions(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	defer adminClient.Close()
 
-	descs, err := adminClient.DescribeConsumerGroups(groupIDs)
+	descs, err := runAdminQuery(ctx, adminClient, func() ([]*sarama.GroupDescription, error) {
+		return adminClient.DescribeConsumerGroups(groupIDs)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to describe consumer groups: %w", err)
 	}
@@ -168,6 +171,10 @@ func NewKafkaExporterService(
 
 // getAdminClient 获取 AdminClient
 func (s *KafkaExporterService) getAdminClient(ctx context.Context, clusterID int64) (*kafka.AdminClient, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	cluster, err := s.clusterRepo.FindByID(ctx, clusterID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get cluster: %w", err)
@@ -182,7 +189,23 @@ func (s *KafkaExporterService) getAdminClient(ctx context.Context, clusterID int
 		authConfigJSON = decrypted
 	}
 
-	return kafka.NewAdminClientWithKerberos(cluster, authConfigJSON, s.kerberosBaseDir)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	connectStart := time.Now()
+	logger.Debug("Creating Kafka AdminClient", "cluster_id", clusterID, "cluster_name", cluster.ClusterName)
+	client, err := kafka.NewAdminClientWithKerberosContext(ctx, cluster, authConfigJSON, s.kerberosBaseDir)
+	if err != nil {
+		logger.Warn("Kafka AdminClient creation failed", "cluster_id", clusterID, "cluster_name", cluster.ClusterName, "elapsed", time.Since(connectStart), "error", err)
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	logger.Debug("Kafka AdminClient creation finished", "cluster_id", clusterID, "cluster_name", cluster.ClusterName, "elapsed", time.Since(connectStart))
+	return client, nil
 }
 
 // GetClusterMetadata 获取集群元数据
@@ -191,37 +214,77 @@ func (s *KafkaExporterService) GetClusterMetadata(ctx context.Context, clusterID
 	if err != nil {
 		return nil, err
 	}
-	defer adminClient.Close()
 
-	brokers, controllerID, err := adminClient.DescribeCluster()
-	if err != nil {
-		return nil, fmt.Errorf("failed to describe cluster: %w", err)
+	return runAdminQuery(ctx, adminClient, func() (*ClusterMetadataInfo, error) {
+		brokers, controllerID, err := adminClient.DescribeCluster()
+		if err != nil {
+			return nil, fmt.Errorf("failed to describe cluster: %w", err)
+		}
+
+		// 获取 Topic 列表
+		topics, err := adminClient.ListTopics()
+		if err != nil {
+			return nil, fmt.Errorf("failed to list topics: %w", err)
+		}
+
+		var brokerInfos []BrokerInfo
+		for _, b := range brokers {
+			// 解析 Addr() 获取 host 和 port
+			// Addr() 返回格式为 "host:port"
+			host, port := parseBrokerAddr(b.Addr())
+			brokerInfos = append(brokerInfos, BrokerInfo{
+				ID:   b.ID(),
+				Host: host,
+				Port: port,
+				Rack: b.Rack(),
+			})
+		}
+
+		return &ClusterMetadataInfo{
+			Brokers:    brokerInfos,
+			Controller: controllerID,
+			TopicCount: len(topics),
+		}, nil
+	})
+}
+
+// runAdminQuery closes the client when its caller's deadline expires, interrupting
+// synchronous Sarama calls that do not accept a context.
+func runAdminQuery[T any](ctx context.Context, adminClient *kafka.AdminClient, query func() (T, error)) (T, error) {
+	var closeOnce sync.Once
+	closeClient := func() {
+		closeOnce.Do(func() { _ = adminClient.Close() })
+	}
+	return runCancelableQuery(ctx, closeClient, query)
+}
+
+func runCancelableQuery[T any](ctx context.Context, closeClient func(), query func() (T, error)) (T, error) {
+	type queryResult struct {
+		value T
+		err   error
 	}
 
-	// 获取 Topic 列表
-	topics, err := adminClient.ListTopics()
-	if err != nil {
-		return nil, fmt.Errorf("failed to list topics: %w", err)
+	if err := ctx.Err(); err != nil {
+		go closeClient()
+		var zero T
+		return zero, err
 	}
 
-	var brokerInfos []BrokerInfo
-	for _, b := range brokers {
-		// 解析 Addr() 获取 host 和 port
-		// Addr() 返回格式为 "host:port"
-		host, port := parseBrokerAddr(b.Addr())
-		brokerInfos = append(brokerInfos, BrokerInfo{
-			ID:   b.ID(),
-			Host: host,
-			Port: port,
-			Rack: b.Rack(),
-		})
-	}
+	results := make(chan queryResult, 1)
+	go func() {
+		value, err := query()
+		results <- queryResult{value: value, err: err}
+	}()
 
-	return &ClusterMetadataInfo{
-		Brokers:    brokerInfos,
-		Controller: controllerID,
-		TopicCount: len(topics),
-	}, nil
+	select {
+	case result := <-results:
+		closeClient()
+		return result.value, result.err
+	case <-ctx.Done():
+		go closeClient()
+		var zero T
+		return zero, ctx.Err()
+	}
 }
 
 // ListConsumerGroups 列出所有消费者组
@@ -288,7 +351,7 @@ func (s *KafkaExporterService) GetConsumerGroupInfo(ctx context.Context, cluster
 	}
 
 	// 4. 批量获取 LogEndOffset
-	endOffsets, err := adminClient.GetTopicPartitionOffsets(topicPartitions)
+	endOffsets, err := adminClient.GetTopicPartitionOffsetsContext(ctx, topicPartitions)
 	if err != nil {
 		logger.Warn("Error getting topic end offsets", "error", err)
 	}
@@ -355,8 +418,12 @@ func (s *KafkaExporterService) GetAllConsumerGroupLags(ctx context.Context, clus
 	if err != nil {
 		return nil, err
 	}
-	defer adminClient.Close()
+	return runAdminQuery(ctx, adminClient, func() ([]*ConsumerGroupInfo, error) {
+		return s.getAllConsumerGroupLags(ctx, adminClient)
+	})
+}
 
+func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, adminClient *kafka.AdminClient) ([]*ConsumerGroupInfo, error) {
 	// 1. 列出所有消费者组
 	groups, err := adminClient.ListConsumerGroups()
 	if err != nil {
@@ -385,6 +452,9 @@ func (s *KafkaExporterService) GetAllConsumerGroupLags(ctx context.Context, clus
 	groupOffsets := make(map[string]map[string]map[int32]int64) // group -> topic -> partition -> offset
 
 	for _, desc := range descs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if desc.ErrorCode != 0 {
 			continue
 		}
@@ -408,14 +478,14 @@ func (s *KafkaExporterService) GetAllConsumerGroupLags(ctx context.Context, clus
 	}
 
 	// 4. 批量获取所有 Topic 分区的 LogEndOffset
-	endOffsets, err := adminClient.GetTopicPartitionOffsets(topicPartitions)
+	endOffsets, err := adminClient.GetTopicPartitionOffsetsContext(ctx, topicPartitions)
 	if err != nil {
 		logger.Warn("Error getting topic end offsets", "error", err)
 	}
 
 	// 4.1 批量获取所有 Topic 分区的 LogStartOffset（用于判断消费 offset 是否已过期）
 	oldestOffsets := make(map[string]map[int32]int64)
-	if oldestOffsetsRaw, err := adminClient.GetTopicPartitionStartOffsets(topicPartitions); err == nil {
+	if oldestOffsetsRaw, err := adminClient.GetTopicPartitionStartOffsetsContext(ctx, topicPartitions); err == nil {
 		oldestOffsets = oldestOffsetsRaw
 	}
 
@@ -553,9 +623,8 @@ func (s *KafkaExporterService) GetTopicPartitionCount(ctx context.Context, clust
 	if err != nil {
 		return nil, err
 	}
-	defer adminClient.Close()
 
-	topics, err := adminClient.ListTopics()
+	topics, err := runAdminQuery(ctx, adminClient, adminClient.ListTopics)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list topics: %w", err)
 	}
@@ -574,9 +643,8 @@ func (s *KafkaExporterService) GetTopicPartitionDetails(ctx context.Context, clu
 	if err != nil {
 		return nil, err
 	}
-	defer adminClient.Close()
 
-	return adminClient.GetTopicPartitionDetails()
+	return runAdminQuery(ctx, adminClient, adminClient.GetTopicPartitionDetails)
 }
 
 // GetTopicPartitionOffsets 获取 Topic 分区的 LogEndOffset
@@ -585,9 +653,10 @@ func (s *KafkaExporterService) GetTopicPartitionOffsets(ctx context.Context, clu
 	if err != nil {
 		return nil, err
 	}
-	defer adminClient.Close()
 
-	return adminClient.GetTopicPartitionOffsets(topicPartitions)
+	return runAdminQuery(ctx, adminClient, func() (map[string]map[int32]int64, error) {
+		return adminClient.GetTopicPartitionOffsetsContext(ctx, topicPartitions)
+	})
 }
 
 // GetTopicPartitionStartOffsets 获取 Topic 分区的 LogStartOffset（最旧偏移量）
@@ -596,9 +665,10 @@ func (s *KafkaExporterService) GetTopicPartitionStartOffsets(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	defer adminClient.Close()
 
-	return adminClient.GetTopicPartitionStartOffsets(topicPartitions)
+	return runAdminQuery(ctx, adminClient, func() (map[string]map[int32]int64, error) {
+		return adminClient.GetTopicPartitionStartOffsetsContext(ctx, topicPartitions)
+	})
 }
 
 // 内部使用的 sarama 类型别名（避免导出）

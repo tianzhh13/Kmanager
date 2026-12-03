@@ -1,11 +1,13 @@
 package kafka
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"kafka-management-platform/internal/logger"
@@ -31,22 +33,127 @@ var (
 	ClusterHostResolver func(hostname, clusterName string) string
 )
 
-// resolvingDialer 自定义 Dialer，所有 TCP 连接都通过 HostResolver 解析主机名
-// 解决 Kafka metadata 返回主机名导致后续连接失败的问题
+// resolvingDialer 自定义 Dialer，所有 TCP 连接都通过 HostResolver 解析主机名。
+// 客户端初始化期间使用 initCtx，成功后切换为常规连接生命周期。
 type resolvingDialer struct {
-	resolver func(string) string
+	resolver     func(string) string
+	timeout      time.Duration
+	initCtx      context.Context
+	mu           sync.Mutex
+	initializing bool
+	initErr      error
+	connections  map[net.Conn]struct{}
 }
 
 func (d *resolvingDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+// DialContext implements proxy.ContextDialer for Sarama code paths that support it.
+func (d *resolvingDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	d.mu.Lock()
+	initCtx := d.initCtx
+	initializing := d.initializing
+	initErr := d.initErr
+	d.mu.Unlock()
+	if initErr != nil {
+		return nil, initErr
+	}
+	if initializing {
+		var cancel context.CancelFunc
+		ctx, cancel = mergeDialContexts(ctx, initCtx)
+		defer cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
-	resolved := d.resolver(host)
+	resolved := host
+	if d.resolver != nil {
+		resolved = d.resolver(host)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if resolved != host {
 		logger.Info("Dialer resolved host", "original", host, "resolved", resolved)
 	}
-	return net.Dial(network, net.JoinHostPort(resolved, port))
+
+	conn, err := (&net.Dialer{Timeout: d.timeout}).DialContext(ctx, network, net.JoinHostPort(resolved, port))
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if initializing {
+		if err := initCtx.Err(); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+
+	d.mu.Lock()
+	if d.initErr != nil {
+		err = d.initErr
+	} else if d.initializing {
+		err = d.initCtx.Err()
+		if err == nil {
+			d.connections[conn] = struct{}{}
+		}
+	}
+	d.mu.Unlock()
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func mergeDialContexts(ctx, initCtx context.Context) (context.Context, context.CancelFunc) {
+	merged, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(initCtx, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (d *resolvingDialer) closeInitializationConnections() {
+	d.mu.Lock()
+	connections := make([]net.Conn, 0, len(d.connections))
+	for conn := range d.connections {
+		connections = append(connections, conn)
+	}
+	d.connections = nil
+	d.mu.Unlock()
+
+	for _, conn := range connections {
+		_ = conn.Close()
+	}
+}
+
+func (d *resolvingDialer) finishInitialization(err error) {
+	d.mu.Lock()
+	d.initializing = false
+	d.initErr = err
+	connections := make([]net.Conn, 0, len(d.connections))
+	for conn := range d.connections {
+		connections = append(connections, conn)
+	}
+	d.connections = nil
+	d.mu.Unlock()
+
+	if err != nil {
+		for _, conn := range connections {
+			_ = conn.Close()
+		}
+	}
 }
 
 // AdminClient Kafka Admin 客户端封装
@@ -57,8 +164,17 @@ type AdminClient struct {
 }
 
 // NewAdminClient 创建 Kafka Admin 客户端
-// 根据集群配置创建支持不同认证方式的客户端
+// 根据集群配置创建支持不同认证方式的客户端。
 func NewAdminClient(cluster *models.Cluster, authConfigJSON string) (*AdminClient, error) {
+	return NewAdminClientContext(context.Background(), cluster, authConfigJSON)
+}
+
+// NewAdminClientContext 创建 Kafka Admin 客户端，并在初始建连期间遵守 ctx deadline。
+func NewAdminClientContext(ctx context.Context, cluster *models.Cluster, authConfigJSON string) (*AdminClient, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	config := sarama.NewConfig()
 	config.Version = sarama.V2_8_0_0
 
@@ -66,6 +182,12 @@ func NewAdminClient(cluster *models.Cluster, authConfigJSON string) (*AdminClien
 	config.Net.DialTimeout = 10 * time.Second
 	config.Net.ReadTimeout = 15 * time.Second
 	config.Net.WriteTimeout = 15 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		config.Metadata.Timeout = time.Until(deadline)
+		if config.Metadata.Timeout <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+	}
 
 	// 创建集群感知的解析器
 	// 如果 ClusterHostResolver 已注入且集群有名称，优先使用集群感知解析
@@ -77,18 +199,30 @@ func NewAdminClient(cluster *models.Cluster, authConfigJSON string) (*AdminClien
 		}
 	}
 
+	dialer := &resolvingDialer{
+		resolver:     resolve,
+		timeout:      config.Net.DialTimeout,
+		initCtx:      ctx,
+		initializing: true,
+		connections:  make(map[net.Conn]struct{}),
+	}
 	// 设置自定义 Proxy Dialer，让所有连接（包括 metadata 返回的 broker）都走 host mapping
 	config.Net.Proxy.Enable = true
-	config.Net.Proxy.Dialer = &resolvingDialer{resolver: resolve}
+	config.Net.Proxy.Dialer = dialer
 
 	// 配置认证方式
 	if err := configureAuth(config, cluster.AuthType, authConfigJSON); err != nil {
+		dialer.finishInitialization(err)
 		return nil, fmt.Errorf("failed to configure auth: %w", err)
 	}
 
 	// 解析 Bootstrap Servers（通过 host mapping 解析主机名）
 	brokers := strings.Split(cluster.BootstrapServers, ",")
 	for i, broker := range brokers {
+		if err := ctx.Err(); err != nil {
+			dialer.finishInitialization(err)
+			return nil, err
+		}
 		broker = strings.TrimSpace(broker)
 		original := broker
 		// 分离 host:port
@@ -105,18 +239,49 @@ func NewAdminClient(cluster *models.Cluster, authConfigJSON string) (*AdminClien
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		dialer.finishInitialization(err)
+		return nil, err
+	}
 	logger.Info("Connecting to Kafka brokers", "brokers", brokers)
 
-	// 创建 Client（会自动处理 SASL 认证）
+	// Sarama 的 NewClient 本身不接受 context；通过 context-aware dialer
+	// 并在 deadline 到期时关闭构造期间的连接，使同步构造可被及时打断。
+	stopCancel := context.AfterFunc(ctx, dialer.closeInitializationConnections)
 	client, err := sarama.NewClient(brokers, config)
+	stopCancel()
+
+	initializationErr := ctx.Err()
+	if initializationErr == nil {
+		initializationErr = err
+	}
+	dialer.finishInitialization(initializationErr)
 	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("failed to create client: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	// Metadata.Timeout only bounds Sarama's initial RefreshMetadata call here.
+	// Do not retain the construction budget as a lifetime timeout on the client.
+	config.Metadata.Timeout = 0
 
-	// 创建 Admin 客户端
 	admin, err := sarama.NewClusterAdminFromClient(client)
 	if err != nil {
+		_ = client.Close()
 		return nil, fmt.Errorf("failed to create cluster admin: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = admin.Close()
+		_ = client.Close()
+		return nil, err
 	}
 
 	return &AdminClient{admin: admin, client: client, config: config}, nil
@@ -412,17 +577,31 @@ func (c *AdminClient) GetTopicPartitionDetails() ([]TopicPartitionInfo, error) {
 // GetTopicPartitionOffsets 获取 Topic 分区的 LogEndOffset
 // 使用 sarama.Client 的 GetOffset 方法获取
 func (c *AdminClient) GetTopicPartitionOffsets(topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
+	return c.GetTopicPartitionOffsetsContext(context.Background(), topicPartitions)
+}
+
+// GetTopicPartitionOffsetsContext 获取分区末尾 offset，并在取消时停止后续分区查询。
+func (c *AdminClient) GetTopicPartitionOffsetsContext(ctx context.Context, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
 	result := make(map[string]map[int32]int64)
 
 	for topic, partitions := range topicPartitions {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		if result[topic] == nil {
 			result[topic] = make(map[int32]int64)
 		}
 		for _, partition := range partitions {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			// 使用 sarama.Client 的 GetOffset 方法获取最新 offset
 			// sarama.OffsetNewest = -1 表示获取最新的 offset
 			offset, err := c.client.GetOffset(topic, partition, sarama.OffsetNewest)
 			if err != nil {
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
 				continue
 			}
 			result[topic][partition] = offset
@@ -432,19 +611,33 @@ func (c *AdminClient) GetTopicPartitionOffsets(topicPartitions map[string][]int3
 	return result, nil
 }
 
-// GetTopicPartitionStartOffsets 获取 Topic 分区的 LogStartOffset（最旧偏移量）
+// GetTopicPartitionStartOffsets 获取 Topic 分区的 LogStartOffset（最旧 offset）
 // 使用 sarama.Client 的 GetOffset 方法获取
 func (c *AdminClient) GetTopicPartitionStartOffsets(topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
+	return c.GetTopicPartitionStartOffsetsContext(context.Background(), topicPartitions)
+}
+
+// GetTopicPartitionStartOffsetsContext 获取分区起始 offset，并在取消时停止后续分区查询。
+func (c *AdminClient) GetTopicPartitionStartOffsetsContext(ctx context.Context, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
 	result := make(map[string]map[int32]int64)
 
 	for topic, partitions := range topicPartitions {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		if result[topic] == nil {
 			result[topic] = make(map[int32]int64)
 		}
 		for _, partition := range partitions {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
 			// sarama.OffsetOldest = -2 表示获取最旧的 offset
 			offset, err := c.client.GetOffset(topic, partition, sarama.OffsetOldest)
 			if err != nil {
+				if ctx.Err() != nil {
+					return result, ctx.Err()
+				}
 				fmt.Printf("[WARN] Failed to get start offset for topic=%s partition=%d: %v\n", topic, partition, err)
 				continue
 			}

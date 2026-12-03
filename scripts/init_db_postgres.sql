@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS cluster (
     auth_config TEXT,
     jmx_exporter_url VARCHAR(256),
     status VARCHAR(32) NOT NULL DEFAULT 'active',
+    health_status VARCHAR(32) NOT NULL DEFAULT 'unknown',
     description TEXT,
     created_by BIGINT NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS cluster (
 
 CREATE INDEX IF NOT EXISTS idx_cluster_name ON cluster(cluster_name);
 CREATE INDEX IF NOT EXISTS idx_cluster_status ON cluster(status);
+CREATE INDEX IF NOT EXISTS idx_cluster_health_status ON cluster(health_status);
 CREATE INDEX IF NOT EXISTS idx_cluster_sasl_mechanism ON cluster(sasl_mechanism);
 
 -- 集群用户关联表

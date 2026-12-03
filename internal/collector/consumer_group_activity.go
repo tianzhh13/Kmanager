@@ -34,7 +34,10 @@ func (c *Collector) collectConsumerGroupActivity(ctx context.Context, cluster *m
 	}
 	sort.Strings(groupIDs)
 
+	describeStart := time.Now()
+	logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "consumer_group_descriptions", "groups", len(groupIDs))
 	descByGroup, err := c.monitorSvc.GetConsumerGroupDescriptions(ctx, cluster.ClusterID, groupIDs)
+	logger.Debug("Collector stage completed", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "consumer_group_descriptions", "elapsed", time.Since(describeStart), "groups", len(descByGroup), "error", err)
 	if err != nil {
 		return nil, fmt.Errorf("failed to describe consumer groups: %w", err)
 	}

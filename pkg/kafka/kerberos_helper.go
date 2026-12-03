@@ -1,6 +1,7 @@
 package kafka
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -79,6 +80,15 @@ func PrepareKerberosAuthConfig(authConfigJSON string, clusterID int64, kerberosB
 
 // NewAdminClientWithKerberos 创建 Kafka Admin 客户端（支持 Kerberos 运行时配置）
 func NewAdminClientWithKerberos(cluster *models.Cluster, authConfigJSON string, kerberosBaseDir string) (*AdminClient, error) {
+	return NewAdminClientWithKerberosContext(context.Background(), cluster, authConfigJSON, kerberosBaseDir)
+}
+
+// NewAdminClientWithKerberosContext 创建 Kafka Admin 客户端，并使初始建连遵守 ctx deadline。
+func NewAdminClientWithKerberosContext(ctx context.Context, cluster *models.Cluster, authConfigJSON string, kerberosBaseDir string) (*AdminClient, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// 如果是 Kerberos 认证，准备运行时配置
 	if cluster.AuthType == models.AuthTypeKerberos && kerberosBaseDir != "" {
 		var err error
@@ -87,5 +97,8 @@ func NewAdminClientWithKerberos(cluster *models.Cluster, authConfigJSON string, 
 			return nil, err
 		}
 	}
-	return NewAdminClient(cluster, authConfigJSON)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return NewAdminClientContext(ctx, cluster, authConfigJSON)
 }

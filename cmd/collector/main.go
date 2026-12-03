@@ -47,7 +47,15 @@ func main() {
 	defer logger.Sync()
 
 	log := logger.GetLogger()
-	log.Info("Starting Kafka Collector...")
+	log.Info("Starting Kafka Collector...",
+		"component", "collector",
+		"config_file", config.LoadedConfigFile(),
+		"log_level", cfg.Log.Level,
+		"log_output_path", logOutputPath,
+		"vm_enabled", cfg.VictoriaMetrics.Enabled,
+		"collector_interval_seconds", cfg.Collector.Interval,
+		"collector_concurrency", cfg.Collector.Concurrency,
+	)
 
 	// 初始化数据库（只读集群列表）
 	db, err := database.Init(cfg)
@@ -74,7 +82,7 @@ func main() {
 	}
 	defer c.Stop()
 
-	log.Info("Kafka Collector is running")
+	log.Info("Kafka Collector is running", "component", "collector")
 
 	// 等待退出信号
 	quit := make(chan os.Signal, 1)

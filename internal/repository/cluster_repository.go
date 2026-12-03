@@ -20,6 +20,12 @@ type ClusterRepository interface {
 	ListByUser(ctx context.Context, userID int64, role models.UserRole, offset, limit int) ([]*models.Cluster, int64, error)
 }
 
+// ClusterHealthRepository 健康态读写接口，与集群配置 CRUD 分离。
+type ClusterHealthRepository interface {
+	UpdateHealthStatus(ctx context.Context, clusterID int64, healthStatus models.ClusterHealthStatus) error
+	GetHealthStatuses(ctx context.Context, clusterIDs []int64) (map[int64]models.ClusterHealthStatus, error)
+}
+
 type clusterRepository struct {
 	db *gorm.DB
 }
@@ -85,6 +91,7 @@ func (r *clusterRepository) List(ctx context.Context, offset, limit int) ([]*mod
 		Offset(offset).
 		Limit(limit).
 		Order("created_at DESC").
+		Order("cluster_id DESC").
 		Find(&clusters).Error
 
 	return clusters, total, err
@@ -116,4 +123,32 @@ func (r *clusterRepository) ListByUser(ctx context.Context, userID int64, role m
 		Find(&clusters).Error
 
 	return clusters, total, err
+}
+
+// UpdateHealthStatus 更新集群健康状态（仅更新 health_status 字段，避免覆盖其他字段）
+func (r *clusterRepository) UpdateHealthStatus(ctx context.Context, clusterID int64, healthStatus models.ClusterHealthStatus) error {
+	return r.db.WithContext(ctx).
+		Model(&models.Cluster{}).
+		Where("cluster_id = ?", clusterID).
+		UpdateColumn("health_status", healthStatus).Error
+}
+
+// GetHealthStatuses 批量读取健康状态，避免列表页逐集群查询。
+func (r *clusterRepository) GetHealthStatuses(ctx context.Context, clusterIDs []int64) (map[int64]models.ClusterHealthStatus, error) {
+	statuses := make(map[int64]models.ClusterHealthStatus, len(clusterIDs))
+	if len(clusterIDs) == 0 {
+		return statuses, nil
+	}
+
+	var clusters []models.Cluster
+	if err := r.db.WithContext(ctx).
+		Select("cluster_id", "health_status").
+		Where("cluster_id IN ?", clusterIDs).
+		Find(&clusters).Error; err != nil {
+		return nil, err
+	}
+	for _, cluster := range clusters {
+		statuses[cluster.ClusterID] = cluster.HealthStatus
+	}
+	return statuses, nil
 }

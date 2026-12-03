@@ -12,6 +12,7 @@ import (
 
 	"kafka-management-platform/internal/cache"
 	"kafka-management-platform/internal/logger"
+	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/repository"
 	"kafka-management-platform/pkg/encryption"
 	"kafka-management-platform/pkg/kafka"
@@ -86,6 +87,16 @@ func (s *Service) getJMXClient(clusterID int64, jmxURL string) *JMXClient {
 
 // GetClusterMetrics 获取集群监控指标（整合 JMX + Kafka Exporter）
 func (s *Service) GetClusterMetrics(ctx context.Context, clusterID int64) (*ClusterMetricsResponse, error) {
+	return s.getClusterMetrics(ctx, clusterID, true)
+}
+
+// GetClusterKafkaMetrics 获取 Kafka Admin 指标，不等待 JMX Exporter。
+// Collector 使用该方法让 Kafka 与 JMX 采集拥有独立超时。
+func (s *Service) GetClusterKafkaMetrics(ctx context.Context, clusterID int64) (*ClusterMetricsResponse, error) {
+	return s.getClusterMetrics(ctx, clusterID, false)
+}
+
+func (s *Service) getClusterMetrics(ctx context.Context, clusterID int64, includeJMX bool) (*ClusterMetricsResponse, error) {
 	logger.Debug("Getting cluster metrics", "cluster_id", clusterID)
 
 	cluster, err := s.clusterRepo.FindByID(ctx, clusterID)
@@ -97,49 +108,59 @@ func (s *Service) GetClusterMetrics(ctx context.Context, clusterID int64) (*Clus
 		ClusterID: clusterID,
 	}
 
-	// 1. 从 JMX Exporter 获取 Broker 指标（支持多个 Broker）
-	// 使用独立超时 context，避免 JMX 不通时拖住后续 AdminClient 调用
-	if cluster.JMXExporterURLs != "" {
+	// 这些数据源并行查询。不要在共享服务里设置过短的总超时，
+	// Collector 也会调用此方法；UI 请求的截止时间由 HTTP handler 管理。
+	var wg sync.WaitGroup
+
+	// 1. 从 JMX Exporter 并行获取 Broker 指标（支持多个 Broker）
+	if includeJMX && cluster.JMXExporterURLs != "" {
 		urls := ParseJMXExporterURLs(cluster.JMXExporterURLs)
 		if len(urls) > 0 {
-			jmxCtx, jmxCancel := context.WithTimeout(ctx, 10*time.Second)
-			multiClient := NewMultiJMXClient(urls)
-			brokerMetrics, err := multiClient.GetAggregatedMetrics(jmxCtx)
-			jmxCancel()
-			if err != nil {
-				logger.Warn("Failed to get JMX metrics (10s timeout)", "cluster_id", clusterID, "error", err)
-				response.JMXExporterAvailable = false
-			} else {
-				response.BrokerMetrics = brokerMetrics
-				response.JMXExporterAvailable = true
-			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				multiClient := NewMultiJMXClient(urls)
+				brokerMetrics, err := multiClient.GetAggregatedMetrics(ctx)
+				if err != nil {
+					logger.Warn("Failed to get JMX metrics", "cluster_id", clusterID, "error", err)
+					response.JMXExporterAvailable = false
+				} else {
+					response.BrokerMetrics = brokerMetrics
+					response.JMXExporterAvailable = true
+				}
+			}()
 		}
 	}
 
-	// 2. 从内置 Kafka Exporter 获取消费者组 Lag
-	// 使用独立超时 context，防止坏 broker 半死状态导致 AdminClient RPC 永久挂起
-	cgCtx, cgCancel := context.WithTimeout(ctx, 30*time.Second)
-	consumerGroups, err := s.kafkaExporter.GetAllConsumerGroupLags(cgCtx, clusterID)
-	cgCancel()
-	if err != nil {
-		logger.Warn("Failed to get consumer group lags (30s timeout)", "cluster_id", clusterID, "error", err)
-		response.KafkaExporterAvailable = false
-	} else {
-		response.ConsumerGroups = consumerGroups
-		response.KafkaExporterAvailable = true
-	}
+	// 2. 从内置 Kafka Exporter 并行获取消费者组 Lag
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		consumerGroups, err := s.kafkaExporter.GetAllConsumerGroupLags(ctx, clusterID)
+		if err != nil {
+			logger.Warn("Failed to get consumer group lags", "cluster_id", clusterID, "error", err)
+			response.KafkaExporterAvailable = false
+		} else {
+			response.ConsumerGroups = consumerGroups
+			response.KafkaExporterAvailable = true
+		}
+	}()
 
-	// 3. 获取元数据
-	metaCtx, metaCancel := context.WithTimeout(ctx, 15*time.Second)
-	metadata, err := s.kafkaExporter.GetClusterMetadata(metaCtx, clusterID)
-	metaCancel()
-	if err != nil {
-		logger.Warn("Failed to get cluster metadata (15s timeout)", "cluster_id", clusterID, "error", err)
-	} else {
-		response.Brokers = metadata.Brokers
-		response.BrokerCount = len(metadata.Brokers)
-		response.TopicCount = metadata.TopicCount
-	}
+	// 3. 并行获取元数据
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		metadata, err := s.kafkaExporter.GetClusterMetadata(ctx, clusterID)
+		if err != nil {
+			logger.Warn("Failed to get cluster metadata", "cluster_id", clusterID, "error", err)
+		} else {
+			response.Brokers = metadata.Brokers
+			response.BrokerCount = len(metadata.Brokers)
+			response.TopicCount = metadata.TopicCount
+		}
+	}()
+
+	wg.Wait()
 
 	return response, nil
 }
@@ -265,7 +286,9 @@ func (h *Handler) GetClusterMetrics(c *gin.Context) {
 	}
 
 	logger.Info("GetClusterMetrics called", "cluster_id", clusterID)
-	metrics, err := h.svc.GetClusterMetrics(c.Request.Context(), clusterID)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
+	defer cancel()
+	metrics, err := h.svc.GetClusterMetrics(ctx, clusterID)
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return
@@ -632,30 +655,30 @@ func (h *Handler) BatchQueryMetrics(c *gin.Context) {
 		return
 	}
 
-// 1. 去重：相同 query+start+end+step+instant 只查一次
-		uniqueMap := make(map[string]int)
-		deduped := make([]dedupedQuery, 0, len(req.Queries))
-		for _, q := range req.Queries {
-			instantPrefix := "0"
-			if q.Instant {
-				instantPrefix = "1"
-			}
-			key := fmt.Sprintf("%s|%s|%d|%d|%s", instantPrefix, q.Query, q.Start, q.End, q.Step)
-			if idx, ok := uniqueMap[key]; ok {
-				deduped[idx].OriginalIDs = append(deduped[idx].OriginalIDs, q.ID)
-			} else {
-				uniqueMap[key] = len(deduped)
-				deduped = append(deduped, dedupedQuery{
-					Key:         key,
-					Query:       q.Query,
-					Start:       time.Unix(q.Start, 0),
-					End:         time.Unix(q.End, 0),
-					Step:        q.Step,
-					IsInstant:   q.Instant,
-					OriginalIDs: []string{q.ID},
-				})
-			}
+	// 1. 去重：相同 query+start+end+step+instant 只查一次
+	uniqueMap := make(map[string]int)
+	deduped := make([]dedupedQuery, 0, len(req.Queries))
+	for _, q := range req.Queries {
+		instantPrefix := "0"
+		if q.Instant {
+			instantPrefix = "1"
 		}
+		key := fmt.Sprintf("%s|%s|%d|%d|%s", instantPrefix, q.Query, q.Start, q.End, q.Step)
+		if idx, ok := uniqueMap[key]; ok {
+			deduped[idx].OriginalIDs = append(deduped[idx].OriginalIDs, q.ID)
+		} else {
+			uniqueMap[key] = len(deduped)
+			deduped = append(deduped, dedupedQuery{
+				Key:         key,
+				Query:       q.Query,
+				Start:       time.Unix(q.Start, 0),
+				End:         time.Unix(q.End, 0),
+				Step:        q.Step,
+				IsInstant:   q.Instant,
+				OriginalIDs: []string{q.ID},
+			})
+		}
+	}
 
 	// 2. 并发查询（缓存 + VM）
 	ctx := c.Request.Context()
@@ -681,17 +704,17 @@ func (h *Handler) BatchQueryMetrics(c *gin.Context) {
 				return
 			}
 
-// 查询 VM
-				var result []byte
-				var qErr error
-				if dq.IsInstant {
-					result, qErr = h.svc.QueryMetricsInstant(ctx, dq.Query)
-				} else {
-					result, qErr = h.svc.QueryMetricsRange(ctx, dq.Query, dq.Start, dq.End, dq.Step)
-				}
-				if qErr != nil {
-					result = []byte(`{"status":"error","data":{"result":[]}}`)
-				}
+			// 查询 VM
+			var result []byte
+			var qErr error
+			if dq.IsInstant {
+				result, qErr = h.svc.QueryMetricsInstant(ctx, dq.Query)
+			} else {
+				result, qErr = h.svc.QueryMetricsRange(ctx, dq.Query, dq.Start, dq.End, dq.Step)
+			}
+			if qErr != nil {
+				result = []byte(`{"status":"error","data":{"result":[]}}`)
+			}
 
 			// 写入缓存
 			_ = metricsCache.Set(ctx, dq.Key, result, 0)
@@ -716,14 +739,12 @@ func (h *Handler) BatchQueryMetrics(c *gin.Context) {
 // 注意：此类型与 dashboard 包中的同名类型字段一致，但分属不同包，
 // dashboard 包通过 VMAggregator 接口引用此类型
 type DashboardVMData struct {
-	TotalBrokers          int
-	TotalPartitions       int
-	CGTotal               int
-	CGLag                 int64
-	BrokerCountByCluster  map[int64]int     // cluster_id -> current broker_count
-	BrokerMaxByCluster    map[int64]int     // cluster_id -> max broker_count in 7d
-	HealthStatusByCluster map[int64]string  // cluster_id -> health_status
-	CGDetails             []CGDetail        // per-cluster consumer group details
+	TotalBrokers         int
+	TotalPartitions      int
+	CGTotal              int
+	CGLag                int64
+	BrokerCountByCluster map[int64]int // cluster_id -> current broker_count
+	CGDetails            []CGDetail    // per-cluster consumer group details
 }
 
 // CGDetail 消费者组详情
@@ -754,8 +775,17 @@ func (s *Service) GetDashboardVMData(ctx context.Context, clusterIDs []int64) *D
 		return nil
 	}
 
+	// VM 聚合查询 20s 内完成；单条 PromQL 最多等待 5s，超时后使用其余结果。
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	// 缓存 key 必须包含实际集群范围，不能让不同页面/权限批次复用同一份聚合数据。
+	cacheClusterIDs := append([]int64(nil), clusterIDs...)
+	sort.Slice(cacheClusterIDs, func(i, j int) bool { return cacheClusterIDs[i] < cacheClusterIDs[j] })
+	dashboardCacheKey := fmt.Sprintf("%s:%v", dashboardVMCacheKey, cacheClusterIDs)
+
 	// 检查缓存
-	if cached, err := dashboardVMCache.Get(ctx, dashboardVMCacheKey); err == nil && cached != nil {
+	if cached, err := dashboardVMCache.Get(ctx, dashboardCacheKey); err == nil && cached != nil {
 		if data, ok := cached.([]byte); ok {
 			var d DashboardVMData
 			if err := json.Unmarshal(data, &d); err == nil {
@@ -780,10 +810,8 @@ func (s *Service) GetDashboardVMData(ctx context.Context, clusterIDs []int64) *D
 
 	queries := map[string]string{
 		"brokers_total":    fmt.Sprintf(`sum(kafka_broker_info{app="kmanager",cluster_id=~"%s"}) by (cluster_id)`, clusterSelector),
-		"broker_max_7d":    fmt.Sprintf(`max by (cluster_id) (max_over_time(kafka_broker_count{app="kmanager",cluster_id=~"%s"}[7d]))`, clusterSelector),
-		"broker_current":   fmt.Sprintf(`max by (cluster_id) (kafka_broker_count{app="kmanager",cluster_id=~"%s"})`, clusterSelector),
 		"partitions_total": fmt.Sprintf(`sum(kafka_topic_partition_replicas{app="kmanager",cluster_id=~"%s"})`, clusterSelector),
-		"cg_total":         `count(count(kafka_consumergroup_lag{app="kmanager"}) by (group,cluster_id))`,
+		"cg_total":         fmt.Sprintf(`count(count(kafka_consumergroup_lag{app="kmanager",cluster_id=~"%s"}) by (consumergroup,cluster_id))`, clusterSelector),
 		"cg_lag":           fmt.Sprintf(`sum(kafka_consumergroup_lag{app="kmanager",cluster_id=~"%s"})`, clusterSelector),
 		"cg_details":       fmt.Sprintf(`kafka_consumergroup_lag{app="kmanager",cluster_id=~"%s"}`, clusterSelector),
 	}
@@ -791,7 +819,9 @@ func (s *Service) GetDashboardVMData(ctx context.Context, clusterIDs []int64) *D
 	resultCh := make(chan queryResult, len(queries))
 	for name, query := range queries {
 		go func(n, q string) {
-			data, err := s.vmClient.QueryInstant(ctx, q)
+			queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelQuery()
+			data, err := s.vmClient.QueryInstant(queryCtx, q)
 			resultCh <- queryResult{name: n, data: data, err: err}
 		}(name, query)
 	}
@@ -808,8 +838,6 @@ func (s *Service) GetDashboardVMData(ctx context.Context, clusterIDs []int64) *D
 
 	// 解析结果
 	brokersByCluster := parseVMValuesByClusterInt64(results["brokers_total"])
-	brokerMaxByCluster := parseVMValuesByClusterInt64(results["broker_max_7d"])
-	brokerCurrentByCluster := parseVMValuesByClusterInt64(results["broker_current"])
 
 	totalBrokers := 0
 	for _, bc := range brokersByCluster {
@@ -834,98 +862,106 @@ func (s *Service) GetDashboardVMData(ctx context.Context, clusterIDs []int64) *D
 		cgDetails = parseCGDetails(data)
 	}
 
-	// 逐集群判定健康状态
-	// 逻辑：7天内 broker 数最大值 vs 当前值，差值为0→healthy，差值>0→error（有 broker 掉线）
-	// 不依赖 JMX 指标（URP/offline），因为不是所有集群都配 JMX
-	healthByCluster := make(map[int64]string, len(clusterIDs))
-	for _, id := range clusterIDs {
-		maxBroker, hasMax := brokerMaxByCluster[id]
-		currentBroker, hasCurrent := brokerCurrentByCluster[id]
-		if hasMax && hasCurrent {
-			if currentBroker < maxBroker {
-				healthByCluster[id] = "error" // 有 broker 掉线
-			} else {
-				healthByCluster[id] = "healthy"
-			}
-		} else if hasCurrent {
-			// 有当前值但无7d历史（新集群），无法比较，用当前值有数据即认为可达
-			healthByCluster[id] = "healthy"
-		} else if _, hasBrokerInfo := brokersByCluster[id]; hasBrokerInfo {
-			// kafka_broker_info 有数据但 kafka_broker_count 无，说明有旧指标残留
-			healthByCluster[id] = "healthy"
-		} else {
-			healthByCluster[id] = "unknown"
-		}
-	}
-
 	vmData := &DashboardVMData{
-		TotalBrokers:           totalBrokers,
-		TotalPartitions:        totalPartitions,
-		CGTotal:                cgTotal,
-		CGLag:                  cgLag,
-		BrokerCountByCluster:   brokersByCluster,
-		BrokerMaxByCluster:     brokerMaxByCluster,
-		HealthStatusByCluster:  healthByCluster,
-		CGDetails:              cgDetails,
+		TotalBrokers:         totalBrokers,
+		TotalPartitions:      totalPartitions,
+		CGTotal:              cgTotal,
+		CGLag:                cgLag,
+		BrokerCountByCluster: brokersByCluster,
+		CGDetails:            cgDetails,
 	}
 
 	// 写入缓存
 	if data, err := json.Marshal(vmData); err == nil {
-		_ = dashboardVMCache.Set(ctx, dashboardVMCacheKey, data, 0)
+		_ = dashboardVMCache.Set(ctx, dashboardCacheKey, data, 0)
 	}
 
 	return vmData
 }
 
-// GetClustersHealthStatus 批量获取集群健康状态（供 Cluster Handler 复用）
-// adminBrokerCounts 可选：若调用方已获取 AdminClient 兜底结果则传入复用，
-// 避免与 GetBrokerCountByCluster 重复直连同一批集群（死集群会各等满超时）
-func (s *Service) GetClustersHealthStatus(ctx context.Context, clusterIDs []int64, adminBrokerCounts ...map[int64]int) map[int64]string {
-	result := make(map[int64]string, len(clusterIDs))
+// ClusterStats 聚合集群 Broker 数量和实时健康状态。
+type ClusterStats struct {
+	BrokerCounts     map[int64]int
+	HealthStatusByID map[int64]string
+}
 
-	if s.vmClient != nil && s.vmClient.IsEnabled() {
-		vmData := s.GetDashboardVMData(ctx, clusterIDs)
+// GetClusterStats 使用 Dashboard 共用的 VM 快照获取列表卡片数据。
+// Kafka AdminClient 直连不在列表请求中同步执行，避免单个慢集群拖住整页。
+func (s *Service) GetClusterStats(ctx context.Context, clusterIDs []int64) ClusterStats {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	stats := ClusterStats{
+		BrokerCounts:     make(map[int64]int, len(clusterIDs)),
+		HealthStatusByID: make(map[int64]string, len(clusterIDs)),
+	}
+
+	dbHealth := s.GetClustersHealthStatusFromDB(ctx, clusterIDs)
+	vmData := s.GetDashboardVMData(ctx, clusterIDs)
+	for _, id := range clusterIDs {
 		if vmData != nil {
-			for _, id := range clusterIDs {
-				if status, ok := vmData.HealthStatusByCluster[id]; ok {
-					result[id] = status
-				} else {
-					result[id] = "unknown"
-				}
+			if count, ok := vmData.BrokerCountByCluster[id]; ok {
+				stats.BrokerCounts[id] = count
 			}
 		}
-	}
-
-	// VM 未覆盖或返回 unknown 的集群，用 AdminClient 补充
-	// 如果 AdminClient 能连上说明集群可达 → healthy
-	// 如果 AdminClient 连不上（如认证变更后）→ error
-	needFallback := false
-	for _, id := range clusterIDs {
-		if result[id] == "" || result[id] == "unknown" {
-			needFallback = true
-			break
+		if status := dbHealth[id]; status != "" {
+			stats.HealthStatusByID[id] = status
+		} else {
+			stats.HealthStatusByID[id] = string(models.ClusterHealthUnknown)
 		}
 	}
-	if needFallback {
-		var adminCounts map[int64]int
-		if len(adminBrokerCounts) > 0 && adminBrokerCounts[0] != nil {
-			adminCounts = adminBrokerCounts[0]
-		} else {
-			adminCounts = s.GetAdminClientBrokerCounts(ctx, clusterIDs)
+
+	return stats
+}
+
+// GetClustersHealthStatusFromDB 从数据库读取集群健康态（快速路径，不直连 Kafka）。
+func (s *Service) GetClustersHealthStatusFromDB(ctx context.Context, clusterIDs []int64) map[int64]string {
+	result := make(map[int64]string, len(clusterIDs))
+	if len(clusterIDs) == 0 {
+		return result
+	}
+
+	if healthRepo, ok := s.clusterRepo.(repository.ClusterHealthRepository); ok {
+		statuses, err := healthRepo.GetHealthStatuses(ctx, clusterIDs)
+		if err != nil {
+			logger.Warn("Failed to read cluster health statuses", "error", err)
 		}
 		for _, id := range clusterIDs {
-			if result[id] == "" || result[id] == "unknown" {
-				if _, ok := adminCounts[id]; ok {
-					result[id] = "healthy"
-				} else {
-					// AdminClient 连不上 → 标记为 error（不健康）
-					result[id] = "error"
-				}
+			if status := statuses[id]; status != "" {
+				result[id] = string(status)
+			} else {
+				result[id] = string(models.ClusterHealthUnknown)
 			}
 		}
+		return result
 	}
 
+	// Compatibility fallback for repository implementations without the batch interface.
+	for _, id := range clusterIDs {
+		if s.clusterRepo == nil {
+			result[id] = string(models.ClusterHealthUnknown)
+			continue
+		}
+		cluster, err := s.clusterRepo.FindByID(ctx, id)
+		if err != nil || cluster == nil || cluster.HealthStatus == "" {
+			result[id] = string(models.ClusterHealthUnknown)
+			continue
+		}
+		result[id] = string(cluster.HealthStatus)
+	}
 	return result
+}
+
+func (s *Service) loadPersistedHealthStatuses(ctx context.Context, clusterIDs []int64) map[int64]string {
+	healthCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return s.GetClustersHealthStatusFromDB(healthCtx, clusterIDs)
+}
+
+// GetClustersHealthStatus 批量获取集群健康状态，统一返回 Collector 落库快照。
+// adminBrokerCounts 保留为兼容参数；健康态不再由请求线程直连 Kafka 推断。
+func (s *Service) GetClustersHealthStatus(ctx context.Context, clusterIDs []int64, _ ...map[int64]int) map[int64]string {
+	return s.GetClustersHealthStatusFromDB(ctx, clusterIDs)
 }
 
 // GetAdminClientBrokerCounts 通过 AdminClient 直接查询各集群的 broker 数量
@@ -940,10 +976,15 @@ func (s *Service) GetAdminClientBrokerCounts(ctx context.Context, clusterIDs []i
 		count     int
 	}
 
+	// 缓存 key 包含实际集群范围，避免列表页、Dashboard 分批复用彼此数据。
+	cacheClusterIDs := append([]int64(nil), clusterIDs...)
+	sort.Slice(cacheClusterIDs, func(i, j int) bool { return cacheClusterIDs[i] < cacheClusterIDs[j] })
+	adminCacheKey := fmt.Sprintf("%s:%v", adminBrokerCountsCacheKey, cacheClusterIDs)
+
 	// 尝试命中缓存
 	missing := make([]int64, 0, len(clusterIDs))
 	cachedCounts := make(map[int64]int, len(clusterIDs))
-	if cached, err := adminBrokerCountsCache.Get(ctx, adminBrokerCountsCacheKey); err == nil && cached != nil {
+	if cached, err := adminBrokerCountsCache.Get(ctx, adminCacheKey); err == nil && cached != nil {
 		if data, ok := cached.([]byte); ok {
 			_ = json.Unmarshal(data, &cachedCounts)
 		}
@@ -999,7 +1040,7 @@ func (s *Service) GetAdminClientBrokerCounts(ctx context.Context, clusterIDs []i
 		merged[k] = v
 	}
 	if data, err := json.Marshal(merged); err == nil {
-		_ = adminBrokerCountsCache.Set(ctx, adminBrokerCountsCacheKey, data, 0)
+		_ = adminBrokerCountsCache.Set(ctx, adminCacheKey, data, 0)
 	}
 
 	return result

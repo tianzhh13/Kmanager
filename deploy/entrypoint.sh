@@ -63,6 +63,9 @@ syncworker:
 collector:
   concurrency: ${COLLECTOR_CONCURRENCY:-10}
   interval: ${COLLECTOR_INTERVAL:-30}
+  admin_timeout: ${COLLECTOR_ADMIN_TIMEOUT:-30}
+  jmx_timeout: ${COLLECTOR_JMX_TIMEOUT:-15}
+  write_timeout: ${COLLECTOR_WRITE_TIMEOUT:-15}
 
 session:
   idle_timeout: ${SESSION_IDLE_TIMEOUT:-15}

@@ -4,20 +4,21 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"time"
 
 	"kafka-management-platform/internal/logger"
 	"kafka-management-platform/internal/models"
+	"kafka-management-platform/internal/service/monitor"
 	"kafka-management-platform/pkg/kafka"
 	"kafka-management-platform/pkg/victoriametrics"
 )
 
 // collectAdminMetrics 采集 AdminClient 指标（元数据 + 消费者组 + 分区 Offset）
 // 返回指标列表和 bool 表示 AdminClient 是否健康（能拿到 broker 数据）
-func (c *Collector) collectAdminMetrics(ctx context.Context, cluster *models.Cluster, partitionDetails []kafka.TopicPartitionInfo) ([]victoriametrics.Metric, bool) {
-	// 1. 获取集群指标（包含 brokers, consumer groups, topic count）
-	metrics, err := c.monitorSvc.GetClusterMetrics(ctx, cluster.ClusterID)
-	if err != nil {
-		logger.Error("Failed to get cluster metrics", "cluster_id", cluster.ClusterID, "cluster_name", cluster.ClusterName, "error", err)
+func (c *Collector) collectAdminMetrics(ctx context.Context, cluster *models.Cluster, partitionDetails []kafka.TopicPartitionInfo, metrics *monitor.ClusterMetricsResponse) ([]victoriametrics.Metric, bool) {
+	// 复用 collectCluster 已获取的集群指标，避免对同一集群重复建立 AdminClient 并查询元数据。
+	if metrics == nil {
+		logger.Warn("Skipping AdminClient metrics because cluster metadata is unavailable", "component", "collector", "cluster_id", cluster.ClusterID, "cluster_name", cluster.ClusterName)
 		return nil, false
 	}
 
@@ -25,7 +26,7 @@ func (c *Collector) collectAdminMetrics(ctx context.Context, cluster *models.Clu
 	adminHealthy := metrics.BrokerCount > 0
 	if !adminHealthy {
 		logger.Warn("AdminClient returned empty data (broker_count=0), cluster may be unreachable",
-			"cluster_id", cluster.ClusterID, "cluster_name", cluster.ClusterName,
+			"component", "collector", "cluster_id", cluster.ClusterID, "cluster_name", cluster.ClusterName,
 			"kafka_exporter_available", metrics.KafkaExporterAvailable)
 	}
 
@@ -59,7 +60,10 @@ func (c *Collector) collectAdminMetrics(ctx context.Context, cluster *models.Clu
 	}
 
 	// 4. Topic 分区数指标
+	stageStart := time.Now()
+	logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "topic_partition_count")
 	topicPartitions, err := c.monitorSvc.GetTopicPartitionCount(ctx, cluster.ClusterID)
+	logger.Debug("Collector stage completed", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "topic_partition_count", "elapsed", time.Since(stageStart), "topics", len(topicPartitions), "error", err)
 	if err == nil {
 		for topic, partitionCount := range topicPartitions {
 			labels := copyLabels(baseLabels)
@@ -81,13 +85,19 @@ func (c *Collector) collectAdminMetrics(ctx context.Context, cluster *models.Clu
 		}
 
 		// 获取所有分区的 LogEndOffset
+		stageStart := time.Now()
+		logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "partition_end_offsets", "topics", len(tpMap))
 		endOffsets, err := c.monitorSvc.GetTopicPartitionOffsets(ctx, cluster.ClusterID, tpMap)
+		logger.Debug("Collector stage completed", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "partition_end_offsets", "elapsed", time.Since(stageStart), "error", err)
 		if err != nil {
 			logger.Warn("Failed to get end offsets", "cluster_id", cluster.ClusterID, "error", err)
 		}
 
 		// 获取所有分区的 LogStartOffset
+		stageStart = time.Now()
+		logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "partition_start_offsets", "topics", len(tpMap))
 		startOffsets, err := c.monitorSvc.GetTopicPartitionStartOffsets(ctx, cluster.ClusterID, tpMap)
+		logger.Debug("Collector stage completed", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "partition_start_offsets", "elapsed", time.Since(stageStart), "error", err)
 		if err != nil {
 			logger.Warn("Failed to get start offsets", "cluster_id", cluster.ClusterID, "error", err)
 		}
@@ -227,6 +237,7 @@ func (c *Collector) collectAdminMetrics(ctx context.Context, cluster *models.Clu
 	)
 
 	logger.Info("Collected admin metrics",
+		"component", "collector",
 		"cluster_id", cluster.ClusterID,
 		"cluster_name", cluster.ClusterName,
 		"metrics", len(vmMetrics),

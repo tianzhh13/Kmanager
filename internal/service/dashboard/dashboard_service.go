@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sync"
 	"time"
 
 	"kafka-management-platform/internal/cache"
@@ -16,15 +15,15 @@ import (
 
 // OverviewResponse Dashboard 概览响应
 type OverviewResponse struct {
-	Clusters              ClusterStats           `json:"clusters"`
-	TopicsTotal           int64                  `json:"topics_total"`
-	BrokersOnline         *int                   `json:"brokers_online"`   // nil when VM unreachable
-	PartitionsTotal       *int                   `json:"partitions_total"` // nil when VM unreachable
-	UsersTotal            int64                  `json:"users_total"`
-	ConsumerGroups        *ConsumerGroupStats    `json:"consumer_groups"` // nil when VM unreachable
-	ConsumerGroupDetails  []ConsumerGroupDetail  `json:"consumer_group_details"`
-	AuthTypeDist          map[string]int         `json:"auth_type_distribution"`
-	ClusterSizes          []ClusterSizeItem      `json:"cluster_sizes"`
+	Clusters             ClusterStats          `json:"clusters"`
+	TopicsTotal          int64                 `json:"topics_total"`
+	BrokersOnline        *int                  `json:"brokers_online"`   // nil when VM unreachable
+	PartitionsTotal      *int                  `json:"partitions_total"` // nil when VM unreachable
+	UsersTotal           int64                 `json:"users_total"`
+	ConsumerGroups       *ConsumerGroupStats   `json:"consumer_groups"` // nil when VM unreachable
+	ConsumerGroupDetails []ConsumerGroupDetail `json:"consumer_group_details"`
+	AuthTypeDist         map[string]int        `json:"auth_type_distribution"`
+	ClusterSizes         []ClusterSizeItem     `json:"cluster_sizes"`
 }
 
 // ClusterStats 集群统计
@@ -56,7 +55,7 @@ type ConsumerGroupDetail struct {
 type ClusterSizeItem struct {
 	ClusterID    int64  `json:"cluster_id"`
 	ClusterName  string `json:"cluster_name"`
-	BrokerCount  *int   `json:"broker_count"`   // nil when VM unreachable
+	BrokerCount  *int   `json:"broker_count"` // nil when VM unreachable
 	TopicCount   int64  `json:"topic_count"`
 	HealthStatus string `json:"health_status"`
 }
@@ -160,73 +159,23 @@ func (s *Service) GetOverview(ctx context.Context, userID int64, role string) (*
 			for _, c := range clusters {
 				clusterNameMap[c.ClusterID] = c.ClusterName
 			}
-details := make([]ConsumerGroupDetail, len(vmData.CGDetails))
-				for i, d := range vmData.CGDetails {
-					details[i] = ConsumerGroupDetail{
-						ClusterID:   d.ClusterID,
-						ClusterName: clusterNameMap[d.ClusterID],
-						GroupID:     d.GroupID,
-						Topic:       d.Topic,
-						TotalLag:    d.TotalLag,
-						MemberCount: d.MemberCount,
-					}
+			details := make([]ConsumerGroupDetail, len(vmData.CGDetails))
+			for i, d := range vmData.CGDetails {
+				details[i] = ConsumerGroupDetail{
+					ClusterID:   d.ClusterID,
+					ClusterName: clusterNameMap[d.ClusterID],
+					GroupID:     d.GroupID,
+					Topic:       d.Topic,
+					TotalLag:    d.TotalLag,
+					MemberCount: d.MemberCount,
 				}
+			}
 			resp.ConsumerGroupDetails = details
 		}
 	}
 
-	// 2.1 如果 VM 无数据或数据不完整，通过 AdminClient 补充
-	// 只要 VM 的 broker/partition/CG 任一为空就触发 AdminClient 兜底
-	// 三组兜底并行执行（每组内部对集群也是并行的，含 10~12s per-cluster 超时），
-	// 避免下线集群把串行等待叠加到超过前端 30s 超时
-	needAdminClientFallback := resp.BrokersOnline == nil || resp.PartitionsTotal == nil || resp.ConsumerGroups == nil
-	var adminClientBrokerCounts map[int64]int
-	if needAdminClientFallback {
-		var wg sync.WaitGroup
-
-		// Broker 兜底
-		if resp.BrokersOnline == nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				adminClientBrokerCounts = s.monitorSvc.GetAdminClientBrokerCounts(ctx, clusterIDs)
-				totalBrokers := 0
-				for _, bc := range adminClientBrokerCounts {
-					totalBrokers += bc
-				}
-				if totalBrokers > 0 {
-					resp.BrokersOnline = &totalBrokers
-				}
-			}()
-		}
-		// Partition 兜底
-		if resp.PartitionsTotal == nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				partitionCount := s.monitorSvc.GetAdminClientPartitionCounts(ctx, clusterIDs)
-				if partitionCount > 0 {
-					resp.PartitionsTotal = &partitionCount
-				}
-			}()
-		}
-		// Consumer Group 兜底
-		if resp.ConsumerGroups == nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				cgTotal, cgLag := s.monitorSvc.GetAdminClientConsumerGroupStats(ctx, clusterIDs)
-				if cgTotal > 0 || cgLag > 0 {
-					resp.ConsumerGroups = &ConsumerGroupStats{
-						Total:    cgTotal,
-						TotalLag: cgLag,
-					}
-				}
-			}()
-		}
-		wg.Wait()
-	}
-
+	// Dashboard 只读 VM 已采集的快照，不在页面请求中同步直连 Kafka。
+	// Kafka 兜底在下线集群上会叠加等待；采集缺失时展示 unknown，待 Collector 刷新。
 	// 3. Per-cluster topic count
 	topicCountByCluster, err := s.topicRepo.CountByCluster(ctx)
 	if err != nil {
@@ -234,7 +183,17 @@ details := make([]ConsumerGroupDetail, len(vmData.CGDetails))
 		topicCountByCluster = make(map[int64]int64)
 	}
 
-	// 4. 构建 cluster_sizes + 统计健康状态
+	// 4. 构建 cluster_sizes + 统计健康状态。
+	// 健康态使用 Collector 持久化的快照，页面请求不再根据 VM 历史数据推断。
+	healthStatusByCluster := make(map[int64]string, len(clusterIDs))
+	for _, cluster := range clusters {
+		status := string(cluster.HealthStatus)
+		if status == "" {
+			status = string(models.ClusterHealthUnknown)
+		}
+		healthStatusByCluster[cluster.ClusterID] = status
+	}
+
 	healthy, warning, errorN, unknown := 0, 0, 0, 0
 	resp.ClusterSizes = make([]ClusterSizeItem, 0, len(clusters))
 
@@ -249,34 +208,18 @@ details := make([]ConsumerGroupDetail, len(vmData.CGDetails))
 			if bc, ok := vmData.BrokerCountByCluster[c.ClusterID]; ok {
 				item.BrokerCount = &bc
 			}
-			item.HealthStatus = vmData.HealthStatusByCluster[c.ClusterID]
-			// VM 没有该集群的健康数据时，用 MySQL 数据兜底
-			if item.HealthStatus == "" || item.HealthStatus == "unknown" {
-				if item.TopicCount > 0 {
-					item.HealthStatus = "healthy"
-				}
-			}
-		} else {
-			// VM 完全不可达：用 MySQL + AdminClient 数据判定
-			if item.TopicCount > 0 {
-				item.HealthStatus = "healthy"
-			} else {
-				item.HealthStatus = "unknown"
-			}
 		}
-		// VM 没有 broker_count 时，用 AdminClient 数据补充
-		if item.BrokerCount == nil && adminClientBrokerCounts != nil {
-			if bc, ok := adminClientBrokerCounts[c.ClusterID]; ok && bc > 0 {
-				item.BrokerCount = &bc
-			}
+		item.HealthStatus = healthStatusByCluster[c.ClusterID]
+		if item.HealthStatus == "" {
+			item.HealthStatus = "unknown"
 		}
 
 		switch item.HealthStatus {
-		case "healthy":
+		case string(models.ClusterHealthHealthy):
 			healthy++
-		case "warning":
+		case string(models.ClusterHealthDegraded):
 			warning++
-		case "error":
+		case string(models.ClusterHealthUnhealthy):
 			errorN++
 		default:
 			unknown++
@@ -290,10 +233,10 @@ details := make([]ConsumerGroupDetail, len(vmData.CGDetails))
 	resp.Clusters.Error = errorN
 	resp.Clusters.Unknown = unknown
 
-// 写入缓存（使用角色区分的 key）
-		if data, err := json.Marshal(resp); err == nil {
-			_ = s.cache.Set(ctx, cacheKey, data, 0)
-		}
+	// 写入缓存（使用角色区分的 key）
+	if data, err := json.Marshal(resp); err == nil {
+		_ = s.cache.Set(ctx, cacheKey, data, 0)
+	}
 
 	return resp, nil
 }

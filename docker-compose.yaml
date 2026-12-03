@@ -32,6 +32,9 @@ services:
       - SESSION_IDLE_TIMEOUT=15
       - COLLECTOR_CONCURRENCY=10
       - COLLECTOR_INTERVAL=30
+      - COLLECTOR_ADMIN_TIMEOUT=30
+      - COLLECTOR_JMX_TIMEOUT=15
+      - COLLECTOR_WRITE_TIMEOUT=15
     restart: unless-stopped
     networks:
       - kmanager-net
@@ -63,6 +66,9 @@ services:
       - VM_QUERY_URL=http://<your_vm_host>:8428
       - COLLECTOR_CONCURRENCY=10
       - COLLECTOR_INTERVAL=30
+      - COLLECTOR_ADMIN_TIMEOUT=30
+      - COLLECTOR_JMX_TIMEOUT=15
+      - COLLECTOR_WRITE_TIMEOUT=15
     restart: unless-stopped
     networks:
       - kmanager-net

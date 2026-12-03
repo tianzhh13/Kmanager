@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS `cluster` (
     `auth_config` TEXT,
     `jmx_exporter_url` VARCHAR(256) COMMENT 'JMX Exporter HTTP 地址（如 http://broker1:7071）',
     `status` VARCHAR(32) NOT NULL DEFAULT 'active',
+    `health_status` VARCHAR(32) NOT NULL DEFAULT 'unknown' COMMENT '健康状态：healthy/degraded/unhealthy/unknown',
     `description` TEXT,
     `created_by` BIGINT NOT NULL,
     `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS `cluster` (
     FOREIGN KEY (`created_by`) REFERENCES `user`(`user_id`),
     INDEX `idx_cluster_name` (`cluster_name`),
     INDEX `idx_status` (`status`),
+    INDEX `idx_health_status` (`health_status`),
     INDEX `idx_sasl_mechanism` (`sasl_mechanism`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

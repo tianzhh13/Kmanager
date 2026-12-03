@@ -13,13 +13,18 @@ import (
 // collectJMXMetrics 采集 JMX Exporter 指标（per-broker 粒度）
 // brokerHostMap: host → broker_id 映射，用于匹配实际 Kafka broker ID
 func (c *Collector) collectJMXMetrics(ctx context.Context, cluster *models.Cluster, brokerHostMap map[string]int) []victoriametrics.Metric {
+	metrics, _ := c.collectJMXMetricsWithBrokerMap(ctx, cluster, func() map[string]int { return brokerHostMap })
+	return metrics
+}
+
+func (c *Collector) collectJMXMetricsWithBrokerMap(ctx context.Context, cluster *models.Cluster, brokerHostMapFn func() map[string]int) ([]victoriametrics.Metric, bool) {
 	if cluster.JMXExporterURLs == "" {
-		return nil
+		return nil, false
 	}
 
 	urls := monitor.ParseJMXExporterURLs(cluster.JMXExporterURLs)
 	if len(urls) == 0 {
-		return nil
+		return nil, false
 	}
 
 	baseLabels := map[string]string{
@@ -36,6 +41,11 @@ func (c *Collector) collectJMXMetrics(ctx context.Context, cluster *models.Clust
 	if err != nil {
 		logger.Warn("Failed to fetch JMX metrics", "cluster_id", cluster.ClusterID, "error", err)
 	} else {
+		var brokerHostMap map[string]int
+		if brokerHostMapFn != nil {
+			brokerHostMap = brokerHostMapFn()
+		}
+
 		// 构建查找索引：directMappings + brokerTopicMappings
 		allDirectMap := make(map[string]string)
 		for k, v := range directMappings {
@@ -206,8 +216,8 @@ func (c *Collector) collectJMXMetrics(ctx context.Context, cluster *models.Clust
 	}
 
 	if len(vmMetrics) > 0 {
-		logger.Info("Collected JMX metrics", "cluster_id", cluster.ClusterID, "metrics", len(vmMetrics))
+		logger.Info("Collected JMX metrics", "component", "collector", "cluster_id", cluster.ClusterID, "metrics", len(vmMetrics))
 	}
 
-	return vmMetrics
+	return vmMetrics, err == nil && len(rawMetrics) > 0
 }
