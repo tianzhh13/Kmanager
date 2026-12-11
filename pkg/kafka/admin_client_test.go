@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"kafka-management-platform/internal/models"
+
+	"github.com/IBM/sarama"
 )
 
 func TestTopicPartitionOffsetQueriesRespectCanceledContext(t *testing.T) {
@@ -141,4 +143,53 @@ func TestResolvingDialerStopsUsingInitializationContextAfterSuccess(t *testing.T
 		t.Fatalf("accept: %v", err)
 	}
 	_ = serverConn.Close()
+}
+
+// fakeOffsetClient 仅覆盖 GetOffset 的测试用 sarama.Client 替身
+// （嵌入 nil 接口：未覆盖的方法被调用时 panic，测试只触达 GetOffset）。
+type fakeOffsetClient struct {
+	sarama.Client
+	offsets       map[string]map[int32]int64
+	failPartition map[int32]bool
+}
+
+func (f *fakeOffsetClient) GetOffset(topic string, partition int32, _ int64) (int64, error) {
+	if f.failPartition[partition] {
+		return 0, errors.New("broker unreachable")
+	}
+	return f.offsets[topic][partition], nil
+}
+
+// 全部分区 offset 拉取失败必须显式返回错误（而非静默空 map）：
+// 采集侧的「失败跳过序列」语义依赖该信号区分连接故障与无数据（2026-12-11 修复）。
+func TestPartitionOffsetFetchTotalFailureSurfacesError(t *testing.T) {
+	c := &AdminClient{client: &fakeOffsetClient{failPartition: map[int32]bool{0: true, 1: true}}}
+	partitions := map[string][]int32{"topic": {0, 1}}
+
+	if _, err := c.GetTopicPartitionOffsetsContext(context.Background(), partitions); err == nil {
+		t.Fatal("total end-offset fetch failure must surface an error, got nil")
+	}
+	if _, err := c.GetTopicPartitionStartOffsetsContext(context.Background(), partitions); err == nil {
+		t.Fatal("total start-offset fetch failure must surface an error, got nil")
+	}
+}
+
+// 部分成功：保留部分结果 + nil error，失败分区由上层按分区粒度跳过。
+func TestPartitionOffsetFetchPartialSuccessKeepsPartialResult(t *testing.T) {
+	c := &AdminClient{client: &fakeOffsetClient{
+		offsets:       map[string]map[int32]int64{"topic": {0: 100}},
+		failPartition: map[int32]bool{1: true},
+	}}
+	partitions := map[string][]int32{"topic": {0, 1}}
+
+	end, err := c.GetTopicPartitionOffsetsContext(context.Background(), partitions)
+	if err != nil {
+		t.Fatalf("partial success must not error: %v", err)
+	}
+	if end["topic"][0] != 100 {
+		t.Fatalf("end offset for partition 0 = %d, want 100", end["topic"][0])
+	}
+	if _, ok := end["topic"][1]; ok {
+		t.Fatal("failed partition 1 must be absent from the partial result")
+	}
 }

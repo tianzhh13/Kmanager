@@ -1,12 +1,15 @@
 import React, { useState, useEffect, useCallback } from 'react'
-import { Alert, Modal } from 'antd'
+import { Alert, Button, Modal, Spin } from 'antd'
 import EChartsReact from 'echarts-for-react/lib/core'
 import echarts from '../../utils/echarts'
 import dayjs, { Dayjs } from 'dayjs'
 import { useSearchParams } from 'react-router-dom'
 import DashboardGrid from '../../components/DashboardGrid'
 import { usePromqlOverrides, useDefaultPromqls, PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
-import { ClusterMetricsResponse, metricsAPI, BatchQueryItem, extractInstantValue } from '../../services/metrics'
+import { ClusterMetricsResponse, metricsAPI, BatchQueryItemV2, extractInstantValue, extractMultiSeriesRaw, VMErrorResponse, VMQueryResponse } from '../../services/metrics'
+import { amplifyStep, buildTimeAxis, formatTimeLabel, nearestIndexInSorted } from '../../utils/timeAxis'
+import { useAsyncLoad } from '../../hooks/useAsyncLoad'
+import { useAutoRefresh } from '../../hooks/useAutoRefresh'
 import { buildLineChartOption, formatBytesForChart } from '../../utils/chartOptions'
 import { StatCard, SectionTitle } from '../../components/bento'
 
@@ -60,8 +63,13 @@ const ClusterOverview: React.FC<ClusterOverviewProps> = ({ cluster, timeRange, q
   })
   const [debugOpen, setDebugOpen] = useState(false)
   const [lagModalOpen, setLagModalOpen] = useState(false)
+  // Task 4.2：数据加载期 Spin + 失败 Alert（含重试），替代 console.error 静默
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  // V2 迁移：查询走服务端注册表 key+args，前端不再拼 PromQL；q() 覆盖不再参与请求构造，
+  // PromqlDebugger 仅保留只读排查入口（overrides 不再影响实际查询）
   const { overrides, getQ, setOverride, resetOverride, resetAll } = usePromqlOverrides('cluster_overview')
-  const { q, defaultPromqls } = useDefaultPromqls(getQ)
+  const { defaultPromqls } = useDefaultPromqls(getQ)
 
   const queryLabels: Record<string, string> = {
     topicPartitions: '分区总数',
@@ -134,118 +142,138 @@ const ClusterOverview: React.FC<ClusterOverviewProps> = ({ cluster, timeRange, q
     return { start, end, step }
   }, [timeRange, quickRange, customRange])
 
-  /** 加载历史数据（单次批量请求替代 N 次独立请求） */
-  const loadHistory = useCallback(async () => {
+  /** 加载历史数据（单次批量请求替代 N 次独立请求；V2：key+args 白名单模式，spec Task 4.1）。
+   *  竞态防护由外层 useAsyncLoad.run 包装提供（Task 13.1 / REQ-D3）。 */
+  const loadHistoryRaw = useCallback(async () => {
     if (!cluster) return
-
+    setHistoryLoading(true)
+    setHistoryError(null)
     try {
-      const clusterId = cluster.cluster_id.toString()
       const { start, end, step } = getTimeRange()
+      const startUnix = start.unix()
+      const endUnix = end.unix()
       const instantStart = dayjs().subtract(1, 'minute').unix()
       const instantEnd = dayjs().unix()
+      // 点数超限时放大 step，保证查询 step 与时间轴口径一致（服务端 range 点数上限 2000）
+      const queryStep = amplifyStep(startUnix, endUnix, step)
+      const durationHours = (endUnix - startUnix) / 3600
 
-      // 构建所有查询（AdminClient 基础查询 + JMX 条件查询）
-      const queries: BatchQueryItem[] = [
-        // 即时查询：AdminClient 指标（始终查询）
-        { id: 'topicPartitions', query: q('topicPartitions', `sum(kafka_topic_partitions{app="kmanager",cluster_id="${clusterId}",topic!~"__.*"})`), start: instantStart, end: instantEnd, step: '60s' },
-        { id: 'cgMemberCount', query: q('cgMemberCount', `count(kafka_consumergroup_members{app="kmanager",cluster_id="${clusterId}",consumergroup!~"__.*"})`), start: instantStart, end: instantEnd, step: '60s' },
-        { id: 'cgMemberTotal', query: q('cgMemberTotal', `sum(kafka_consumergroup_members{app="kmanager",cluster_id="${clusterId}",consumergroup!~"__.*"})`), start: instantStart, end: instantEnd, step: '60s' },
-        { id: 'isrTotal', query: q('isrTotal', `sum(kafka_topic_partition_in_sync_replica{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-        { id: 'nonPreferred', query: q('nonPreferred', `(count(kafka_topic_partition_leader_is_preferred{app="kmanager",cluster_id="${clusterId}"}<1)or vector(0))and(count(kafka_topic_partition_leader_is_preferred{app="kmanager",cluster_id="${clusterId}"})>0)or(absent(kafka_topic_partition_leader_is_preferred{app="kmanager",cluster_id="${clusterId}"})and vector(-1))`), start: instantStart, end: instantEnd, step: '60s' },
+      // 构建所有查询（key 见 internal/service/monitor/promql.go Registry；
+      // cluster 由服务端按路由 :id 注入，args 不传集群）
+      const queries: BatchQueryItemV2[] = [
+        // 即时查询：AdminClient 指标（保持现有「最近1分钟 + step 60s 的 range」语义）
+        { id: 'topicPartitions', key: 'topicPartitions', start: instantStart, end: instantEnd, step: '60s' },
+        { id: 'cgMemberCount', key: 'cgMemberCount', start: instantStart, end: instantEnd, step: '60s' },
+        { id: 'cgMemberTotal', key: 'cgMemberTotal', start: instantStart, end: instantEnd, step: '60s' },
+        { id: 'isrTotal', key: 'isrTotal', start: instantStart, end: instantEnd, step: '60s' },
+        { id: 'nonPreferred', key: 'nonPreferred', start: instantStart, end: instantEnd, step: '60s' },
         // 即时查询：JMX 指标（仅 JMX Exporter 可用时才查）
         ...(jmxAvailable ? [
-          { id: 'activeBroker', query: q('activeBroker', `max(kafka_controller_kafkacontroller_activebrokercount{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'fencedBroker', query: q('fencedBroker', `max(kafka_controller_kafkacontroller_fencedbrokercount{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'globalPartition', query: q('globalPartition', `max(kafka_controller_kafkacontroller_globalpartitioncount{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'globalTopic', query: q('globalTopic', `max(kafka_controller_kafkacontroller_globaltopiccount{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'replicaImbalance', query: q('replicaImbalance', `max(kafka_controller_kafkacontroller_preferredreplicaimbalancecount{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'offlinePartitions', query: q('offlinePartitions', `max(kafka_controller_kafkacontroller_offlinepartitionscount{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'activeController', query: q('activeController', `max(kafka_controller_kafkacontroller_activecontrollercount{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'offlineLogDirCount', query: q('offlineLogDirCount', `max(kafka_log_logmanager_offlinelogdirectorycount{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'logDirOffline', query: q('logDirOffline', `max(kafka_log_logmanager_logdirectoryoffline{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'invalidMagic', query: q('invalidMagic', `sum(kafka_server_brokertopicmetrics_invalidmagicnumberrecords_total{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'invalidCrc', query: q('invalidCrc', `sum(kafka_server_brokertopicmetrics_invalidmessagecrcrecords_total{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
-          { id: 'invalidOffset', query: q('invalidOffset', `sum(kafka_server_brokertopicmetrics_invalidoffsetorsequencerecords_total{app="kmanager",cluster_id="${clusterId}"})`), start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'activeBroker', key: 'activeBroker', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'fencedBroker', key: 'fencedBroker', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'globalPartition', key: 'globalPartition', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'globalTopic', key: 'globalTopic', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'replicaImbalance', key: 'replicaImbalance', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'offlinePartitions', key: 'offlinePartitions', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'activeController', key: 'activeController', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'offlineLogDirCount', key: 'offlineLogDirCount', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'logDirOffline', key: 'logDirOffline', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'invalidMagic', key: 'invalidMagic', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'invalidCrc', key: 'invalidCrc', start: instantStart, end: instantEnd, step: '60s' },
+          { id: 'invalidOffset', key: 'invalidOffset', start: instantStart, end: instantEnd, step: '60s' },
         ] : []),
         // 范围查询：AdminClient 指标（始终查询）
-        { id: 'produceRate', query: q('produceRate', `sum(rate(kafka_topic_partition_current_offset{app="kmanager",cluster_id="${clusterId}",topic!~"__.*"}[30s]))`), start: start.unix(), end: end.unix(), step },
-        { id: 'consumeRate', query: q('consumeRate', `sum(rate(kafka_consumergroup_current_offset{app="kmanager",cluster_id="${clusterId}"}[30s]))`), start: start.unix(), end: end.unix(), step },
-        { id: 'lagTrend', query: q('lagTrend', `sum(kafka_consumergroup_lag_sum{app="kmanager",cluster_id="${clusterId}"})`), start: start.unix(), end: end.unix(), step },
-        // 范围查询：JMX 指标（仅 JMX Exporter 可用时才查）
+        { id: 'produceRate', key: 'produceRate', start: startUnix, end: endUnix, step: queryStep },
+        { id: 'consumeRate', key: 'consumeRate', start: startUnix, end: endUnix, step: queryStep },
+        { id: 'lagTrend', key: 'lagTrend', start: startUnix, end: endUnix, step: queryStep },
+        // 范围查询：JMX 指标（仅 JMX Exporter 可用时才查；bytesIn/bytesOut 与 BrokerMonitor 同名，Registry 加页面前缀消歧）
         ...(jmxAvailable ? [
-          { id: 'bytesIn', query: q('bytesIn', `sum(rate(kafka_server_brokertopicmetrics_bytesin_total{app="kmanager",cluster_id="${clusterId}"}[30s]))`), start: start.unix(), end: end.unix(), step },
-          { id: 'bytesOut', query: q('bytesOut', `sum(rate(kafka_server_brokertopicmetrics_bytesout_total{app="kmanager",cluster_id="${clusterId}"}[30s]))`), start: start.unix(), end: end.unix(), step },
-          { id: 'bytesRejected', query: q('bytesRejected', `sum(rate(kafka_server_brokertopicmetrics_bytesrejected_total{app="kmanager",cluster_id="${clusterId}"}[30s]))`), start: start.unix(), end: end.unix(), step },
-          { id: 'failedProduce', query: q('failedProduce', `sum(rate(kafka_server_brokertopicmetrics_failedproducerequests_total{app="kmanager",cluster_id="${clusterId}"}[30s]))`), start: start.unix(), end: end.unix(), step },
-          { id: 'failedFetch', query: q('failedFetch', `sum(rate(kafka_server_brokertopicmetrics_failedfetchrequests_total{app="kmanager",cluster_id="${clusterId}"}[30s]))`), start: start.unix(), end: end.unix(), step },
-          { id: 'messagesIn', query: q('messagesIn', `sum(rate(kafka_server_brokertopicmetrics_messagesin_total{app="kmanager",cluster_id="${clusterId}"}[30s]))`), start: start.unix(), end: end.unix(), step },
+          { id: 'bytesIn', key: 'clusterOverview.bytesIn', start: startUnix, end: endUnix, step: queryStep },
+          { id: 'bytesOut', key: 'clusterOverview.bytesOut', start: startUnix, end: endUnix, step: queryStep },
+          { id: 'bytesRejected', key: 'bytesRejected', start: startUnix, end: endUnix, step: queryStep },
+          { id: 'failedProduce', key: 'failedProduce', start: startUnix, end: endUnix, step: queryStep },
+          { id: 'failedFetch', key: 'failedFetch', start: startUnix, end: endUnix, step: queryStep },
+          { id: 'messagesIn', key: 'messagesIn', start: startUnix, end: endUnix, step: queryStep },
         ] : []),
       ]
 
-      // 单次批量请求
-      const res = await metricsAPI.batchQuery(queries)
+      // 单次批量请求（V2：路由绑定集群 :id，RequireClusterAccess 生效）
+      const res = await metricsAPI.batchQueryV2(cluster.cluster_id, queries)
       const r = res.data.results
+
+      // error 响应窄化为 undefined（extractInstantValue 仅接受成功响应；
+      // r[key] 为 {status:'error'} 时各 extract 函数安全返回 null → 卡片显示「暂无数据」）
+      const successOf = (id: string): VMQueryResponse | undefined => {
+        const resp = r[id]
+        return resp?.status === 'success' ? resp : undefined
+      }
 
       // 提取即时值
       setOverviewStats({
-        topicPartitionTotal: extractInstantValue(r['topicPartitions']),
-        consumerGroupMemberCount: extractInstantValue(r['cgMemberCount']),
-        consumerGroupMemberTotal: extractInstantValue(r['cgMemberTotal']),
-        isrTotal: extractInstantValue(r['isrTotal']),
-        nonPreferredLeaderCount: extractInstantValue(r['nonPreferred']),
-        activeBrokerCount: extractInstantValue(r['activeBroker']),
-        fencedBrokerCount: extractInstantValue(r['fencedBroker']),
-        globalPartitionCount: extractInstantValue(r['globalPartition']),
-        globalTopicCount: extractInstantValue(r['globalTopic']),
-        preferredReplicaImbalance: extractInstantValue(r['replicaImbalance']),
-        offlinePartitionsCount: extractInstantValue(r['offlinePartitions']),
-        activeControllerCount: extractInstantValue(r['activeController']),
-        offlineLogDirectoryCount: extractInstantValue(r['offlineLogDirCount']),
-        logDirectoryOffline: extractInstantValue(r['logDirOffline']),
+        topicPartitionTotal: extractInstantValue(successOf('topicPartitions')),
+        consumerGroupMemberCount: extractInstantValue(successOf('cgMemberCount')),
+        consumerGroupMemberTotal: extractInstantValue(successOf('cgMemberTotal')),
+        isrTotal: extractInstantValue(successOf('isrTotal')),
+        nonPreferredLeaderCount: extractInstantValue(successOf('nonPreferred')),
+        activeBrokerCount: extractInstantValue(successOf('activeBroker')),
+        fencedBrokerCount: extractInstantValue(successOf('fencedBroker')),
+        globalPartitionCount: extractInstantValue(successOf('globalPartition')),
+        globalTopicCount: extractInstantValue(successOf('globalTopic')),
+        preferredReplicaImbalance: extractInstantValue(successOf('replicaImbalance')),
+        offlinePartitionsCount: extractInstantValue(successOf('offlinePartitions')),
+        activeControllerCount: extractInstantValue(successOf('activeController')),
+        offlineLogDirectoryCount: extractInstantValue(successOf('offlineLogDirCount')),
+        logDirectoryOffline: extractInstantValue(successOf('logDirOffline')),
       })
 
-      // 根据查询范围生成完整时间轴，缺失数据点填 null
-      // 当时间范围达到 24 小时时，使用包含日期的格式，避免不同日期的相同时间点重叠
-      const durationHours = end.diff(start, 'hour', true)
-      const timeFormat = durationHours >= 24 ? 'MM-DD HH:mm' : 'HH:mm'
-      const fullTimes: string[] = []
-      let cursor = start
-      while (cursor.isBefore(end) || cursor.isSame(end, 'minute')) {
-        fullTimes.push(cursor.format(timeFormat))
-        cursor = cursor.add(parseInt(step), 'second')
+      // 时间轴：公共 timeAxis 生成 unix 秒刻度（点数口径与后端一致，点数超限自动放大），
+      // 标签统一经 formatTimeLabel 格式化（≥24h 带日期，避免跨天时间点重叠）
+      const axisUnix: number[] = buildTimeAxis(startUnix, endUnix, queryStep, { format: (u) => String(u) }).map(Number)
+      const fullTimes: string[] = axisUnix.map(u => formatTimeLabel(u, durationHours))
+
+      // 将 VM 返回的稀疏时间序列按 unix 秒对齐到完整时间轴，缺失填 null。
+      // 2026-12-11：改为半步长容差最近点吸附——VM query_range 的时间戳按 step 网格
+      // 对齐（相位可能早于 start），与 buildTimeAxis 的 start 锚定轴整体错位时，
+      // 精确相等匹配会全部落空（图表空），容差吸附免疫该错位。
+      const alignToTimes = (resp: VMQueryResponse | VMErrorResponse | undefined): (number | null)[] => {
+        const series = extractMultiSeriesRaw(resp)
+        if (!series || series.times.length === 0) return axisUnix.map(() => null)
+        const spacing = axisUnix.length > 1 ? axisUnix[1] - axisUnix[0] : 0
+        const out: (number | null)[] = axisUnix.map(() => null)
+        series.times.forEach((t, i) => {
+          const idx = nearestIndexInSorted(axisUnix, t, spacing / 2)
+          if (idx >= 0 && out[idx] === null) out[idx] = series.values[i]
+        })
+        return out
       }
 
-      // 将 VM 返回的稀疏时间序列对齐到完整时间轴，缺失填 null
-      const alignToTimes = (values: Array<[number, string]>): (number | null)[] => {
-        const map = new Map(values.map(v => [dayjs.unix(v[0]).format(timeFormat), parseFloat(v[1]) || 0] as [string, number]))
-        return fullTimes.map(t => map.has(t) ? map.get(t)! : null)
-      }
-
-      // 从批量查询结果中提取时间序列 values
-      const getValues = (key: string): Array<[number, string]> => {
-        const result = r[key]?.data?.result
-        return result && result.length > 0 ? result[0].values : []
-      }
-
-      setProduceRateData({ times: fullTimes, values: alignToTimes(getValues('produceRate')) })
-      setConsumeRateData({ times: fullTimes, values: alignToTimes(getValues('consumeRate')) })
-      setLagTrendData({ times: fullTimes, values: alignToTimes(getValues('lagTrend')) })
-      setBytesInData({ times: fullTimes, values: alignToTimes(getValues('bytesIn')) })
-      setBytesOutData({ times: fullTimes, values: alignToTimes(getValues('bytesOut')) })
-      setBytesRejectedData({ times: fullTimes, values: alignToTimes(getValues('bytesRejected')) })
-      setFailedProduceRateData({ times: fullTimes, values: alignToTimes(getValues('failedProduce')) })
-      setFailedFetchRateData({ times: fullTimes, values: alignToTimes(getValues('failedFetch')) })
-      setMessagesInRateData({ times: fullTimes, values: alignToTimes(getValues('messagesIn')) })
+      setProduceRateData({ times: fullTimes, values: alignToTimes(r['produceRate']) })
+      setConsumeRateData({ times: fullTimes, values: alignToTimes(r['consumeRate']) })
+      setLagTrendData({ times: fullTimes, values: alignToTimes(r['lagTrend']) })
+      setBytesInData({ times: fullTimes, values: alignToTimes(r['bytesIn']) })
+      setBytesOutData({ times: fullTimes, values: alignToTimes(r['bytesOut']) })
+      setBytesRejectedData({ times: fullTimes, values: alignToTimes(r['bytesRejected']) })
+      setFailedProduceRateData({ times: fullTimes, values: alignToTimes(r['failedProduce']) })
+      setFailedFetchRateData({ times: fullTimes, values: alignToTimes(r['failedFetch']) })
+      setMessagesInRateData({ times: fullTimes, values: alignToTimes(r['messagesIn']) })
 
       setDataCorruptionStats({
-        invalidMagicNumber: extractInstantValue(r['invalidMagic']),
-        invalidCrc: extractInstantValue(r['invalidCrc']),
-        invalidOffset: extractInstantValue(r['invalidOffset']),
+        invalidMagicNumber: extractInstantValue(successOf('invalidMagic')),
+        invalidCrc: extractInstantValue(successOf('invalidCrc')),
+        invalidOffset: extractInstantValue(successOf('invalidOffset')),
       })
     } catch (error) {
-      console.error('Failed to load history', error)
+      // 失败可见化（Task 4.2）：顶部 Alert + 重试按钮，替代 console.error 静默
+      setHistoryError(error instanceof Error ? error.message : '监控数据加载失败，请稍后重试')
+    } finally {
+      setHistoryLoading(false)
     }
-  }, [cluster, getTimeRange, jmxAvailable, overrides])
+  }, [cluster, getTimeRange, jmxAvailable])
+
+  // Task 13.1：竞态防护 + 60s 自动刷新（隐藏暂停）+ 新鲜度标注
+  const { run: guardedLoad } = useAsyncLoad()
+  const loadHistory = useCallback(() => guardedLoad(loadHistoryRaw), [guardedLoad, loadHistoryRaw])
+  const { lastUpdatedAt } = useAutoRefresh(loadHistory, { enabled: Boolean(cluster) })
 
   useEffect(() => {
     if (cluster) {
@@ -262,7 +290,24 @@ const ClusterOverview: React.FC<ClusterOverviewProps> = ({ cluster, timeRange, q
         <Alert message="Kafka 连接失败" description="无法连接到 Kafka 集群获取消费者组信息" type="error" showIcon style={{ marginBottom: 16 }} />
       )}
 
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+      {historyError && (
+        <Alert
+          message="监控数据加载失败"
+          description={historyError}
+          type="error"
+          showIcon
+          action={<Button size="small" danger onClick={loadHistory}>重试</Button>}
+          style={{ marginBottom: 16 }}
+        />
+      )}
+
+      <Spin spinning={historyLoading}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+        {lastUpdatedAt ? (
+          <span style={{ fontSize: 12, color: 'var(--text-3)' }}>
+            更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')} · 每 60s 自动刷新
+          </span>
+        ) : <span />}
         <PromqlDebugButton onClick={() => setDebugOpen(true)} overrideCount={Object.keys(overrides).length} />
       </div>
 
@@ -313,6 +358,7 @@ const ClusterOverview: React.FC<ClusterOverviewProps> = ({ cluster, timeRange, q
           ] : []),
         ]}
       />
+      </Spin>
       <PromqlDebugger
         open={debugOpen}
         onClose={() => setDebugOpen(false)}

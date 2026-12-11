@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
+import dayjs from 'dayjs'
 import EChartsReact from 'echarts-for-react/lib/core'
 import echarts from '../utils/echarts'
 import { useNavigate } from 'react-router-dom'
 import { Spin, Modal } from 'antd'
 import { SectionTitle, HealthDot } from '../components/bento'
 import { dashboardService, DashboardOverview } from '../services/dashboardService'
+import { useAutoRefresh } from '../hooks/useAutoRefresh'
 import { createDonutChartOption, createHorizontalStackedBarChartOption, DonutDataItem, StackedBarSeries } from '../utils/chartOptions'
 
 const Dashboard: React.FC = () => {
@@ -13,12 +15,16 @@ const Dashboard: React.FC = () => {
   const [lagModalOpen, setLagModalOpen] = useState(false)
   const navigate = useNavigate()
 
+  // Task 13.1：轮询逻辑换成共享 hook（隐藏标签页暂停；恢复可见时立即补刷）
+  const { lastUpdatedAt } = useAutoRefresh(() => loadDashboard(false), { intervalMs: 30_000 })
+
   useEffect(() => {
-    loadDashboard()
+    void loadDashboard(true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const loadDashboard = async () => {
-    setLoading(true)
+  const loadDashboard = async (showLoading = true) => {
+    if (showLoading) setLoading(true)
     try {
       const data = await dashboardService.getOverview()
       setOverview(data)
@@ -26,76 +32,54 @@ const Dashboard: React.FC = () => {
       // Fallback: try the old composite approach
       try {
         const { clusterAPI } = await import('../services/cluster')
-        const { metricsAPI } = await import('../services/metrics')
         const api = (await import('../services/api')).default
-        const clusterRes = await clusterAPI.list(1, 100)
+        const clusterRes = await clusterAPI.listWithStats(1, 100)
         const clusters = clusterRes.data || []
         const authMap: Record<string, number> = {}
-        clusters.forEach((c: any) => {
+        clusters.forEach(c => {
           const type = c.auth_type === 'none' ? 'NONE' :
             c.auth_type === 'plaintext' ? 'PLAIN' :
             c.auth_type === 'scram' ? 'SCRAM' :
             c.auth_type === 'kerberos' ? 'Kerberos' : c.auth_type.toUpperCase()
           authMap[type] = (authMap[type] || 0) + 1
         })
-        const metricsResults = await Promise.all(
-          clusters.map(async (cluster: any) => {
-            try {
-              const res = await metricsAPI.getClusterMetrics(cluster.cluster_id)
-              return { cluster_id: cluster.cluster_id, cluster_name: cluster.cluster_name, data: res.data }
-            } catch {
-              return { cluster_id: cluster.cluster_id, cluster_name: cluster.cluster_name, data: null }
-            }
-          })
-        )
+
         let totalTopics = 0
         let totalBrokers = 0
-        let totalLag = 0
-        let totalCG = 0
-        const clusterSizes: DashboardOverview['cluster_sizes'] = []
-        let healthy = 0, warning = 0, error = 0, unknown = 0
-        metricsResults.forEach(r => {
-          if (r.data) {
-            totalTopics += r.data.topic_count || 0
-            totalBrokers += r.data.broker_count || 0
-            totalLag += r.data.consumer_groups?.reduce((s: number, g: any) => s + g.total_lag, 0) || 0
-            totalCG += r.data.consumer_groups?.length || 0
-            const urp = r.data.broker_metrics?.under_replicated_partitions || 0
-            const offline = r.data.broker_metrics?.offline_partitions_count || 0
-            // 有 JMX 数据时按 URP/offline 判定；无 JMX 但 AdminClient 可用时默认 healthy
-            if (offline > 0) error++
-            else if (urp > 0) warning++
-            else healthy++
-            clusterSizes.push({
-              cluster_id: r.cluster_id,
-              cluster_name: r.cluster_name,
-              broker_count: r.data.broker_count || null,
-              topic_count: r.data.topic_count || 0,
-              health_status: offline > 0 ? 'error' : urp > 0 ? 'warning' : 'healthy',
-            })
-          } else {
-            unknown++
-            clusterSizes.push({
-              cluster_id: r.cluster_id,
-              cluster_name: r.cluster_name,
-              broker_count: null,
-              topic_count: 0,
-              health_status: 'unknown',
-            })
+        let knownBrokerCounts = 0
+        let healthy = 0, warning = 0, error = 0
+        const clusterSizes: DashboardOverview['cluster_sizes'] = clusters.map(c => {
+          totalTopics += c.topic_count || 0
+          if (c.broker_count !== undefined && c.broker_count !== null) {
+            totalBrokers += c.broker_count
+            knownBrokerCounts++
+          }
+          if (c.health_status === 'healthy') healthy++
+          else if (c.health_status === 'degraded') warning++
+          else if (c.health_status === 'unhealthy') error++
+
+          return {
+            cluster_id: c.cluster_id,
+            cluster_name: c.cluster_name,
+            broker_count: c.broker_count ?? null,
+            topic_count: c.topic_count || 0,
+            health_status: c.health_status || 'unknown',
           }
         })
+        const unknown = Math.max(clusterRes.total - healthy - warning - error, 0)
+
         let totalUsers = 0
         try {
           const userRes = await api.get('/users', { params: { page: 1, page_size: 1 } })
           totalUsers = userRes.data?.total || 0
         } catch { /* non-admin */ }
         setOverview({
-          clusters: { total: clusters.length, healthy, warning, error, unknown },
+          clusters: { total: clusterRes.total, healthy, warning, error, unknown },
           topics_total: totalTopics,
-          brokers_online: totalBrokers > 0 ? totalBrokers : null,
+          brokers_online: knownBrokerCounts > 0 ? totalBrokers : null,
           partitions_total: null,
           users_total: totalUsers,
-          consumer_groups: { total: totalCG, total_lag: totalLag },
+          consumer_groups: null,
           consumer_group_details: [],
           auth_type_distribution: authMap,
           cluster_sizes: clusterSizes,
@@ -104,7 +88,7 @@ const Dashboard: React.FC = () => {
         /* ignore */
       }
     } finally {
-      setLoading(false)
+      if (showLoading) setLoading(false)
     }
   }
 
@@ -125,8 +109,8 @@ const Dashboard: React.FC = () => {
   // Health ring data
   const healthDonutData: DonutDataItem[] = [
     { name: 'Healthy', value: clusters.healthy, color: '#10b981' },
-    { name: 'Warning', value: clusters.warning, color: '#f59e0b' },
-    { name: 'Error', value: clusters.error, color: '#ef4444' },
+    { name: 'Degraded', value: clusters.warning, color: '#f59e0b' },
+    { name: 'Unhealthy', value: clusters.error, color: '#ef4444' },
     { name: 'Unknown', value: clusters.unknown, color: '#a8a29e' },
   ].filter(d => d.value > 0)
 
@@ -180,6 +164,12 @@ const Dashboard: React.FC = () => {
       <div className="page-header">
         <h1>仪表盘</h1>
         <div className="page-accent-line" />
+        {/* Task 13.1 数据新鲜度标注（REQ-D4） */}
+        {lastUpdatedAt && (
+          <span style={{ fontSize: 12, color: 'var(--text-3)' }}>
+            更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')} · 每 30s 自动刷新
+          </span>
+        )}
       </div>
 
       <div className="bento-grid">
@@ -358,8 +348,8 @@ const Dashboard: React.FC = () => {
               {cluster_sizes.map(c => {
                 const statusMap: Record<string, { label: string; color: string }> = {
                   healthy: { label: '正常', color: '#10b981' },
-                  warning: { label: '副本不足', color: '#f59e0b' },
-                  error: { label: '有离线分区', color: '#ef4444' },
+                  degraded: { label: '部分探测异常', color: '#f59e0b' },
+                  unhealthy: { label: 'Kafka 与 JMX 均不可达', color: '#ef4444' },
                   unknown: { label: '未知', color: '#a8a29e' },
                 }
                 const s = statusMap[c.health_status] || statusMap.unknown

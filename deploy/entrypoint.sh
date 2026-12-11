@@ -53,8 +53,12 @@ log:
   compress: ${LOG_COMPRESS:-true}
 
 victoriametrics:
-  write_url: ${VM_WRITE_URL:-http://localhost:8428/insert/0/prometheus}
-  query_url: ${VM_QUERY_URL:-http://localhost:8428/select/0/prometheus}
+  # 单机版默认语义：write_url=完整导入路径，query_url=base URL（client 拼 /api/v1/query(_range)）
+  # 集群版（vmcluster）写法：VM_WRITE_URL=http://vminsert:8480/insert/0/prometheus，VM_QUERY_URL=http://vmselect:8481/select/0/prometheus
+  write_url: ${VM_WRITE_URL:-http://localhost:8428/api/v1/import/prometheus}
+  query_url: ${VM_QUERY_URL:-http://localhost:8428}
+  query_timeout: ${VM_QUERY_TIMEOUT:-30}
+  write_retry: ${VM_WRITE_RETRY:-2}
   enabled: ${VM_ENABLED:-true}
 
 syncworker:
@@ -79,6 +83,9 @@ cookie:
 cors:
   allowed_origins:
 ${CORS_ORIGINS_YAML}
+
+kerberos:
+  base_dir: "${KERBEROS_BASE_DIR:-./kerberos}"
 EOF
 
 echo "[entrypoint] config.yaml generated at $CONFIG_FILE"

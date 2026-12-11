@@ -7,9 +7,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kafka-management-platform/internal/logger"
+	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/repository"
 	"kafka-management-platform/pkg/encryption"
 	"kafka-management-platform/pkg/kafka"
@@ -24,6 +26,10 @@ type ConsumerGroupInfo struct {
 	Members  int            `json:"member_count"`
 	TotalLag int64          `json:"total_lag"`
 	Topics   []TopicLagInfo `json:"topics"`
+	// LagAvailable 可用性标记（REQ-A1 / Task 7.3）：
+	// true=该组本轮全部分区 offset 拉取成功；false=本轮存在拉取失败，
+	// 失败分区的 lag 序列已在采集侧跳过（不产出 0 值伪装序列）。
+	LagAvailable bool `json:"lag_available"`
 }
 
 // ConsumerGroupDescription 消费组的完整描述（状态机/成员/协议），
@@ -64,6 +70,27 @@ func (s *KafkaExporterService) GetConsumerGroupDescriptions(ctx context.Context,
 		return nil, fmt.Errorf("failed to describe consumer groups: %w", err)
 	}
 
+	return buildConsumerGroupDescriptions(descs), nil
+}
+
+// GetConsumerGroupDescriptionsWithAdmin 基于池化共享 AdminClient 批量获取消费组描述（Task 11.1）。
+func (s *KafkaExporterService) GetConsumerGroupDescriptionsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient, groupIDs []string) (map[string]*ConsumerGroupDescription, error) {
+	if len(groupIDs) == 0 {
+		return map[string]*ConsumerGroupDescription{}, nil
+	}
+
+	descs, err := runPooledQuery(ctx, func() ([]*sarama.GroupDescription, error) {
+		return adminClient.DescribeConsumerGroups(groupIDs)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to describe consumer groups: %w", err)
+	}
+
+	return buildConsumerGroupDescriptions(descs), nil
+}
+
+// buildConsumerGroupDescriptions 将 sarama 组描述转换为对外结构（纯转换，可复用）。
+func buildConsumerGroupDescriptions(descs []*sarama.GroupDescription) map[string]*ConsumerGroupDescription {
 	result := make(map[string]*ConsumerGroupDescription, len(descs))
 	for _, d := range descs {
 		if d.ErrorCode != 0 {
@@ -99,7 +126,7 @@ func (s *KafkaExporterService) GetConsumerGroupDescriptions(ctx context.Context,
 		}
 		result[d.GroupId] = desc
 	}
-	return result, nil
+	return result
 }
 
 // TopicLagInfo Topic 级别的 Lag 信息
@@ -149,6 +176,41 @@ type BrokerInfo struct {
 	Rack string `json:"rack"` // Broker 机架信息
 }
 
+// CollectorFailureStats 采集失败计数（并发安全，Task 7.1）。
+// 供后续自指标任务（Task 12）读取并写入 kmanager_collector_* 序列；
+// 本任务只负责累加，不接入 /metrics 或 VM 写入。
+type CollectorFailureStats struct {
+	endOffsetFetchFailures atomic.Int64 // 分区 end-offset 拉取失败（该分区本轮不产出 lag 序列）次数
+	groupMetaFailures      atomic.Int64 // 组级描述/offset 拉取失败（该组本轮不产出任何 lag 序列）次数
+	partitionOffsetSkips   atomic.Int64 // 分区 offset 拉取失败而跳过的分区 offset 序列条数（collector 写路径）
+}
+
+// packageFailureStats 全局失败计数器实例
+var packageFailureStats = &CollectorFailureStats{}
+
+// FailureStats 返回全局采集失败计数器（Task 12 自指标接入点）
+func FailureStats() *CollectorFailureStats { return packageFailureStats }
+
+// EndOffsetFetchFailures 分区 end-offset 拉取失败累计次数
+func (s *CollectorFailureStats) EndOffsetFetchFailures() int64 {
+	return s.endOffsetFetchFailures.Load()
+}
+
+// GroupMetaFailures 组级元数据/offset 拉取失败累计次数
+func (s *CollectorFailureStats) GroupMetaFailures() int64 { return s.groupMetaFailures.Load() }
+
+// PartitionOffsetSkips 分区 offset 拉取失败累计跳过的序列条数
+func (s *CollectorFailureStats) PartitionOffsetSkips() int64 { return s.partitionOffsetSkips.Load() }
+
+// RecordEndOffsetFetchFailure 记一次分区 end-offset 拉取失败（该分区本轮不产出 lag 序列）
+func (s *CollectorFailureStats) RecordEndOffsetFetchFailure() { s.endOffsetFetchFailures.Add(1) }
+
+// RecordGroupMetaFailure 记一次组级拉取失败（该组本轮不产出任何 lag 序列）
+func (s *CollectorFailureStats) RecordGroupMetaFailure() { s.groupMetaFailures.Add(1) }
+
+// RecordPartitionOffsetSkips 记 n 条因分区 offset 拉取失败而跳过的 offset 序列
+func (s *CollectorFailureStats) RecordPartitionOffsetSkips(n int64) { s.partitionOffsetSkips.Add(n) }
+
 // KafkaExporterService 内置 Kafka Exporter 服务
 type KafkaExporterService struct {
 	clusterRepo     repository.ClusterRepository
@@ -171,22 +233,9 @@ func NewKafkaExporterService(
 
 // getAdminClient 获取 AdminClient
 func (s *KafkaExporterService) getAdminClient(ctx context.Context, clusterID int64) (*kafka.AdminClient, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	cluster, err := s.clusterRepo.FindByID(ctx, clusterID)
+	cluster, authConfigJSON, err := s.resolveClusterAuth(ctx, clusterID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get cluster: %w", err)
-	}
-
-	var authConfigJSON string
-	if cluster.AuthConfig != "" {
-		decrypted, err := s.encryptionSvc.DecryptString(cluster.AuthConfig)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decrypt auth config: %w", err)
-		}
-		authConfigJSON = decrypted
+		return nil, err
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -208,6 +257,41 @@ func (s *KafkaExporterService) getAdminClient(ctx context.Context, clusterID int
 	return client, nil
 }
 
+// resolveClusterAuth 读取集群与解密认证配置（供 getAdminClient 与 collector 池化路径共用，Task 11.1）
+func (s *KafkaExporterService) resolveClusterAuth(ctx context.Context, clusterID int64) (*models.Cluster, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+
+	cluster, err := s.clusterRepo.FindByID(ctx, clusterID)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to get cluster: %w", err)
+	}
+
+	var authConfigJSON string
+	if cluster.AuthConfig != "" {
+		decrypted, err := s.encryptionSvc.DecryptString(cluster.AuthConfig)
+		if err != nil {
+			return nil, "", fmt.Errorf("failed to decrypt auth config: %w", err)
+		}
+		authConfigJSON = decrypted
+	}
+	return cluster, authConfigJSON, nil
+}
+
+// CreateAdminClientForCluster 为指定集群创建独立 AdminClient（调用方负责 Close）。
+// 供 collector 连接池使用（Task 11.1 / design D8），复用本服务的集群解析与 Kerberos 逻辑。
+func (s *KafkaExporterService) CreateAdminClientForCluster(ctx context.Context, clusterID int64) (*kafka.AdminClient, error) {
+	return s.getAdminClient(ctx, clusterID)
+}
+
+// runPooledQuery 与 runAdminQuery 相同的超时可放弃语义，但不关闭 client——
+// 供 collector 池化 AdminClient（Task 11.1）复用：client 生命周期归池所有，
+// 到期放弃结果即可（sarama 自身超时兜底，池由 TestConnection+轮换自愈）。
+func runPooledQuery[T any](ctx context.Context, query func() (T, error)) (T, error) {
+	return runCancelableQuery(ctx, func() {}, query)
+}
+
 // GetClusterMetadata 获取集群元数据
 func (s *KafkaExporterService) GetClusterMetadata(ctx context.Context, clusterID int64) (*ClusterMetadataInfo, error) {
 	adminClient, err := s.getAdminClient(ctx, clusterID)
@@ -215,7 +299,18 @@ func (s *KafkaExporterService) GetClusterMetadata(ctx context.Context, clusterID
 		return nil, err
 	}
 
-	return runAdminQuery(ctx, adminClient, func() (*ClusterMetadataInfo, error) {
+	return runAdminQuery(ctx, adminClient, s.describeClusterMetadata(adminClient))
+}
+
+// GetClusterMetadataWithAdmin 基于池化共享 AdminClient 查询元数据（Task 11.1）。
+// 不创建也不关闭 client（生命周期归 collector 池所有）。
+func (s *KafkaExporterService) GetClusterMetadataWithAdmin(ctx context.Context, adminClient *kafka.AdminClient) (*ClusterMetadataInfo, error) {
+	return runPooledQuery(ctx, s.describeClusterMetadata(adminClient))
+}
+
+// describeClusterMetadata 元数据查询体（describe cluster + list topics）
+func (s *KafkaExporterService) describeClusterMetadata(adminClient *kafka.AdminClient) func() (*ClusterMetadataInfo, error) {
+	return func() (*ClusterMetadataInfo, error) {
 		brokers, controllerID, err := adminClient.DescribeCluster()
 		if err != nil {
 			return nil, fmt.Errorf("failed to describe cluster: %w", err)
@@ -245,7 +340,7 @@ func (s *KafkaExporterService) GetClusterMetadata(ctx context.Context, clusterID
 			Controller: controllerID,
 			TopicCount: len(topics),
 		}, nil
-	})
+	}
 }
 
 // runAdminQuery closes the client when its caller's deadline expires, interrupting
@@ -356,58 +451,19 @@ func (s *KafkaExporterService) GetConsumerGroupInfo(ctx context.Context, cluster
 		logger.Warn("Error getting topic end offsets", "error", err)
 	}
 
-	// 5. 计算每个 Topic 的 Lag
-	topicLags := make(map[string]*TopicLagInfo)
-	var totalLag int64
+	// 5. 计算每个 Topic 的 Lag。
+	// 失败语义与采集路径一致（design §4.1）：endOffsets 缺失的分区视为本轮拉取失败，
+	// 跳过该分区（不产出 lag=0 伪装数据），组级 lag_available=false。
+	info := buildConsumerGroupInfos(
+		[]*sarama.GroupDescription{desc},
+		map[string]map[string]map[int32]int64{groupID: consumerOffsets},
+		endOffsets,
+		nil,
+		adminClient.CalculateConsumerGroupLagSeconds,
+	)[0]
+	info.GroupID = groupID
 
-	for topic, partitions := range consumerOffsets {
-		topicLag := &TopicLagInfo{
-			Topic: topic,
-		}
-
-		for partition, currentOffset := range partitions {
-			var endOffset int64
-			if endOffsets[topic] != nil {
-				endOffset = endOffsets[topic][partition]
-			}
-
-			lag := endOffset - currentOffset
-			if lag < 0 {
-				lag = 0
-			}
-
-			partitionLag := PartitionLagInfo{
-				Partition:     partition,
-				CurrentOffset: currentOffset,
-				EndOffset:     endOffset,
-				Lag:           lag,
-			}
-
-			topicLag.Partitions = append(topicLag.Partitions, partitionLag)
-			topicLag.CurrentOffset += currentOffset
-			topicLag.EndOffset += endOffset
-			topicLag.Lag += lag
-		}
-
-		if len(topicLag.Partitions) > 0 {
-			topicLags[topic] = topicLag
-		}
-	}
-
-	// 转换为切片
-	var topics []TopicLagInfo
-	for _, tl := range topicLags {
-		topics = append(topics, *tl)
-		totalLag += tl.Lag
-	}
-
-	return &ConsumerGroupInfo{
-		GroupID:  groupID,
-		State:    desc.State,
-		Members:  len(desc.Members),
-		TotalLag: totalLag,
-		Topics:   topics,
-	}, nil
+	return info, nil
 }
 
 // GetAllConsumerGroupLags 获取所有消费者组的 Lag（内置 Kafka Exporter 核心功能）
@@ -419,18 +475,27 @@ func (s *KafkaExporterService) GetAllConsumerGroupLags(ctx context.Context, clus
 		return nil, err
 	}
 	return runAdminQuery(ctx, adminClient, func() ([]*ConsumerGroupInfo, error) {
-		return s.getAllConsumerGroupLags(ctx, adminClient)
+		return s.getAllConsumerGroupLags(ctx, adminClient, clusterID)
 	})
 }
 
-func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, adminClient *kafka.AdminClient) ([]*ConsumerGroupInfo, error) {
+// GetAllConsumerGroupLagsWithAdmin 基于池化共享 AdminClient 获取所有消费者组 Lag（Task 11.1）。
+// 不创建也不关闭 client（生命周期归 collector 池所有）。
+func (s *KafkaExporterService) GetAllConsumerGroupLagsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient, clusterID int64) ([]*ConsumerGroupInfo, error) {
+	logger.Info("Getting all consumer group lags (pooled admin)", "cluster_id", clusterID)
+	return runPooledQuery(ctx, func() ([]*ConsumerGroupInfo, error) {
+		return s.getAllConsumerGroupLags(ctx, adminClient, clusterID)
+	})
+}
+
+func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, adminClient *kafka.AdminClient, clusterID int64) ([]*ConsumerGroupInfo, error) {
 	// 1. 列出所有消费者组
 	groups, err := adminClient.ListConsumerGroups()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list consumer groups: %w", err)
 	}
 
-	logger.Info("Found consumer groups", "count", len(groups))
+	logger.Info("Found consumer groups", "cluster_id", clusterID, "count", len(groups))
 
 	// 2. 批量描述消费者组
 	groupIDs := make([]string, 0, len(groups))
@@ -447,40 +512,67 @@ func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, admi
 		return nil, fmt.Errorf("failed to describe consumer groups: %w", err)
 	}
 
-	// 3. 收集所有需要查询 EndOffset 的 Topic 分区
-	topicPartitions := make(map[string][]int32)
-	groupOffsets := make(map[string]map[string]map[int32]int64) // group -> topic -> partition -> offset
-
+	// 3. 组级并发（≤ maxGroupConcurrency，design D8/REQ-F2）拉取各组 offsets。
+	// 失败语义与迁移前一致：拉取失败的组不写入 groupOffsets，
+	// 由 buildConsumerGroupInfos 标记 lag_available=false（lag_up=0）。
+	type groupOffsetsResult struct {
+		groupID string
+		offsets map[string]map[int32]int64
+		fetchOK bool
+	}
+	described := make([]*sarama.GroupDescription, 0, len(descs))
 	for _, desc := range descs {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		if desc.ErrorCode != 0 {
 			continue
 		}
-
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		described = append(described, desc)
+	}
+	offsetResults := make(chan *groupOffsetsResult, len(described))
+	runBounded(ctx, maxLagConcurrency, len(described), func(i int) {
+		desc := described[i]
 		offsetResp, err := adminClient.ListConsumerGroupOffsets(desc.GroupId, nil)
 		if err != nil {
-			logger.Warn("Error getting offsets for group", "group", desc.GroupId, "error", err)
-			continue
+			logger.Warn("Error getting offsets for group", "cluster_id", clusterID, "group", desc.GroupId, "error", err)
+			offsetResults <- &groupOffsetsResult{groupID: desc.GroupId}
+			return
 		}
-
-		groupOffsets[desc.GroupId] = make(map[string]map[int32]int64)
+		offsets := make(map[string]map[int32]int64, len(offsetResp.Blocks))
 		for topic, partitions := range offsetResp.Blocks {
-			groupOffsets[desc.GroupId][topic] = make(map[int32]int64)
+			offsets[topic] = make(map[int32]int64)
 			for partition, block := range partitions {
 				if block.Offset >= 0 {
-					groupOffsets[desc.GroupId][topic][partition] = block.Offset
-					topicPartitions[topic] = append(topicPartitions[topic], partition)
+					offsets[topic][partition] = block.Offset
 				}
+			}
+		}
+		offsetResults <- &groupOffsetsResult{groupID: desc.GroupId, offsets: offsets, fetchOK: true}
+	})
+	close(offsetResults)
+
+	groupOffsets := make(map[string]map[string]map[int32]int64, len(described)) // group -> topic -> partition -> offset
+	topicPartitions := make(map[string][]int32)
+	for r := range offsetResults {
+		if !r.fetchOK {
+			continue
+		}
+		groupOffsets[r.groupID] = r.offsets
+		for topic, partitions := range r.offsets {
+			for partition := range partitions {
+				topicPartitions[topic] = append(topicPartitions[topic], partition)
 			}
 		}
 	}
 
-	// 4. 批量获取所有 Topic 分区的 LogEndOffset
+	// 4. 批量获取所有 Topic 分区的 LogEndOffset。
+	// 失败语义（REQ-A1）：AdminClient 仅回填拉取成功的分区，结果 map 中缺失的
+	// 分区即为本轮拉取失败（不再静默吞掉），下游跳过该分区的 lag 序列，
+	// 不再以 end=0 钳出 lag=0 伪装数据。
 	endOffsets, err := adminClient.GetTopicPartitionOffsetsContext(ctx, topicPartitions)
 	if err != nil {
-		logger.Warn("Error getting topic end offsets", "error", err)
+		logger.Warn("Error getting topic end offsets", "cluster_id", clusterID, "error", err)
 	}
 
 	// 4.1 批量获取所有 Topic 分区的 LogStartOffset（用于判断消费 offset 是否已过期）
@@ -489,27 +581,175 @@ func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, admi
 		oldestOffsets = oldestOffsetsRaw
 	}
 
-	// 5. 计算每个消费者组的 Lag
+	// 5. 计算每个消费者组的 Lag（失败语义集中在 buildConsumerGroupInfos）。
+	// lag_seconds 已并入组级并发阶段预计算（design D8/REQ-F2：不再每分区串行二次 RPC），
+	// buildConsumerGroupInfos 通过纯查表 fn 消费预计算结果。
+	lagSecondsMap := precomputeLagSeconds(ctx, adminClient, groupOffsets, endOffsets, oldestOffsets, maxLagConcurrency)
+	lagSecondsOf := func(topic string, partition int32, currentOffset, endOffset int64) (int64, error) {
+		if sec, ok := lagSecondsMap[lagSecondsKey(topic, partition, currentOffset)]; ok {
+			return sec, nil
+		}
+		return -1, fmt.Errorf("lag seconds not computed for %s/%d@%d", topic, partition, currentOffset)
+	}
+
+	endOffsetFailuresBefore := FailureStats().EndOffsetFetchFailures()
+	result := buildConsumerGroupInfos(descs, groupOffsets, endOffsets, oldestOffsets, lagSecondsOf)
+	if skipped := FailureStats().EndOffsetFetchFailures() - endOffsetFailuresBefore; skipped > 0 {
+		logger.Warn("Consumer group lag collection skipped partitions with failed end-offset fetch",
+			"cluster_id", clusterID, "skipped_partitions", skipped)
+	}
+
+	logger.Info("Processed consumer groups", "cluster_id", clusterID, "count", len(result))
+	return result, nil
+}
+
+// maxLagConcurrency lag 采集阶段（组级 offsets / lag_seconds 预计算）的并发上限（design D8 / REQ-F2）
+const maxLagConcurrency = 8
+
+// runBounded 以 ≤limit 并发执行 count 个任务（design D8/REQ-F2）。
+// 返回运行期间实际达到的最大并发数（供并发上限单测断言）。ctx 取消时不再派发剩余任务。
+func runBounded(ctx context.Context, limit, count int, fn func(i int)) int {
+	if limit <= 0 {
+		limit = 1
+	}
+	sem := make(chan struct{}, limit)
+	var mu sync.Mutex
+	cur, maxInFlight := 0, 0
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			mu.Lock()
+			cur++
+			if cur > maxInFlight {
+				maxInFlight = cur
+			}
+			mu.Unlock()
+			fn(i)
+			mu.Lock()
+			cur--
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	return maxInFlight
+}
+
+// lagSecondsKey lag_seconds 预计算的去重键：lagSeconds 仅由 (topic, partition, currentOffset) 决定，
+// 多个消费组共享同一分区同一 offset 时只计算一次
+func lagSecondsKey(topic string, partition int32, currentOffset int64) string {
+	return fmt.Sprintf("%s/%d/%d", topic, partition, currentOffset)
+}
+
+// precomputeLagSeconds 并发预计算各分区的 lag_seconds（≤limit，design D8/REQ-F2）。
+// 仅对「lag>0 且 offset 未过期」的分区发 RPC（与 buildConsumerGroupInfos 的计算条件一致），
+// 返回 map[topic]map[partition]map[currentOffset]seconds（-1 表示该分区计算失败）。
+func precomputeLagSeconds(
+	ctx context.Context,
+	adminClient *kafka.AdminClient,
+	groupOffsets map[string]map[string]map[int32]int64,
+	endOffsets map[string]map[int32]int64,
+	oldestOffsets map[string]map[int32]int64,
+	limit int,
+) map[string]int64 {
+	type lagSecondsJob struct {
+		topic         string
+		partition     int32
+		currentOffset int64
+		endOffset     int64
+		key           string
+	}
+	var jobs []lagSecondsJob
+	seen := make(map[string]struct{})
+	for _, topics := range groupOffsets {
+		for topic, parts := range topics {
+			for partition, currentOffset := range parts {
+				endOffset, ok := endOffsets[topic][partition]
+				if !ok {
+					continue // end-offset 拉取失败：buildConsumerGroupInfos 会跳过并计数，无需 lag_seconds
+				}
+				lag := endOffset - currentOffset
+				if lag <= 0 || currentOffset < 0 {
+					continue
+				}
+				if oldest := oldestOffsets[topic][partition]; oldest >= 0 && currentOffset < oldest {
+					continue // offset 已被日志清理，跳过计算（与原逻辑一致）
+				}
+				key := lagSecondsKey(topic, partition, currentOffset)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				jobs = append(jobs, lagSecondsJob{topic: topic, partition: partition, currentOffset: currentOffset, endOffset: endOffset, key: key})
+			}
+		}
+	}
+
+	results := make(map[string]int64, len(jobs))
+	var mu sync.Mutex
+	runBounded(ctx, limit, len(jobs), func(i int) {
+		j := jobs[i]
+		sec, err := adminClient.CalculateConsumerGroupLagSeconds(j.topic, j.partition, j.currentOffset, j.endOffset)
+		if err != nil {
+			sec = -1
+		}
+		mu.Lock()
+		results[j.key] = sec
+		mu.Unlock()
+	})
+	return results
+}
+
+// lagSecondsFunc 计算 lag 时间（秒）的函数签名（便于单测注入）
+type lagSecondsFunc func(topic string, partition int32, currentOffset, endOffset int64) (int64, error)
+
+// buildConsumerGroupInfos 基于已拉取的数据组装消费组 lag 信息（纯计算，可单测）。
+// 失败语义契约（design §4.1 D3）：
+//   - 描述失败（desc.ErrorCode != 0）：组级元数据失败，跳过该组全部 lag 序列并计数；
+//   - 组 offsets 拉取失败（groupOffsets 无该组条目）：保留组条目但不产出任何 lag
+//     序列，lag_available=false 并计数（供 lag_up=0 写入）；
+//   - endOffsets 缺失的分区视为本轮 end-offset 拉取失败：该分区不产出任何 lag 序列
+//     并计数（不再以 end=0 钳出 lag=0 伪装数据）；
+//   - 负 lag 钳 0 仅作用于真实拉取成功的数据（时钟偏移/重复消费场景）。
+func buildConsumerGroupInfos(
+	descs []*sarama.GroupDescription,
+	groupOffsets map[string]map[string]map[int32]int64,
+	endOffsets map[string]map[int32]int64,
+	oldestOffsets map[string]map[int32]int64,
+	lagSecondsFn lagSecondsFunc,
+) []*ConsumerGroupInfo {
 	var result []*ConsumerGroupInfo
+
 	for _, desc := range descs {
 		if desc.ErrorCode != 0 {
+			FailureStats().RecordGroupMetaFailure()
 			logger.Warn("Error describing group", "group", desc.GroupId, "error_code", desc.ErrorCode)
 			continue
 		}
 
 		info := &ConsumerGroupInfo{
-			GroupID: desc.GroupId,
-			State:   desc.State,
-			Members: len(desc.Members),
+			GroupID:      desc.GroupId,
+			State:        desc.State,
+			Members:      len(desc.Members),
+			LagAvailable: true,
 		}
 
 		offsets, ok := groupOffsets[desc.GroupId]
 		if !ok {
+			// 组 offsets 拉取失败：不产出任何 lag 序列，标记不可用（lag_up=0）
+			info.LagAvailable = false
+			FailureStats().RecordGroupMetaFailure()
 			result = append(result, info)
 			continue
 		}
 
-		// 计算每个 Topic 的 Lag
+		failedPartitions := 0
 		topicLags := make(map[string]*TopicLagInfo)
 		var totalLag int64
 
@@ -519,13 +759,21 @@ func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, admi
 			}
 
 			for partition, currentOffset := range partitions {
-				// 获取 EndOffset
-				var endOffset int64
+				// 失败语义：endOffsets 缺失 = 本轮 end-offset 拉取失败，
+				// 跳过该分区（不产出任何序列），不写入 lag=0 伪装数据
+				endOffset, ok := int64(0), false
 				if endOffsets[topic] != nil {
-					endOffset = endOffsets[topic][partition]
+					endOffset, ok = endOffsets[topic][partition]
+				}
+				if !ok {
+					failedPartitions++
+					FailureStats().RecordEndOffsetFetchFailure()
+					logger.Warn("End offset fetch failed, skipping partition lag",
+						"group", desc.GroupId, "topic", topic, "partition", partition)
+					continue
 				}
 
-				// 计算 Lag
+				// 真实成功数据：负 lag（时钟偏移/重复消费）钳 0 保留
 				lag := endOffset - currentOffset
 				if lag < 0 {
 					lag = 0
@@ -542,8 +790,8 @@ func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, admi
 					if oldest >= 0 && currentOffset < oldest {
 						// offset 已过期（被日志清理删除），跳过计算
 						lagSeconds = -1
-					} else {
-						ls, err := adminClient.CalculateConsumerGroupLagSeconds(topic, partition, currentOffset, endOffset)
+					} else if lagSecondsFn != nil {
+						ls, err := lagSecondsFn(topic, partition, currentOffset, endOffset)
 						if err != nil {
 							logger.Warn("Failed to calculate lag seconds", "topic", topic, "partition", partition, "error", err)
 							lagSeconds = -1
@@ -573,6 +821,10 @@ func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, admi
 			}
 		}
 
+		if failedPartitions > 0 {
+			info.LagAvailable = false
+		}
+
 		// 转换为切片
 		for _, tl := range topicLags {
 			info.Topics = append(info.Topics, *tl)
@@ -582,8 +834,7 @@ func (s *KafkaExporterService) getAllConsumerGroupLags(ctx context.Context, admi
 		result = append(result, info)
 	}
 
-	logger.Info("Processed consumer groups", "count", len(result))
-	return result, nil
+	return result
 }
 
 // GetTopicOffsets 获取 Topic 的 Offset 信息
@@ -637,6 +888,22 @@ func (s *KafkaExporterService) GetTopicPartitionCount(ctx context.Context, clust
 	return result, nil
 }
 
+// GetTopicPartitionCountWithAdmin 基于池化共享 AdminClient 查询 Topic 分区数（Task 11.1）。
+// 不创建也不关闭 client。
+func (s *KafkaExporterService) GetTopicPartitionCountWithAdmin(ctx context.Context, adminClient *kafka.AdminClient) (map[string]int32, error) {
+	topics, err := runPooledQuery(ctx, adminClient.ListTopics)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list topics: %w", err)
+	}
+
+	result := make(map[string]int32)
+	for name, detail := range topics {
+		result[name] = detail.NumPartitions
+	}
+
+	return result, nil
+}
+
 // GetTopicPartitionDetails 获取 Topic 分区详情（包括 Offset）
 func (s *KafkaExporterService) GetTopicPartitionDetails(ctx context.Context, clusterID int64) ([]kafka.TopicPartitionInfo, error) {
 	adminClient, err := s.getAdminClient(ctx, clusterID)
@@ -645,6 +912,11 @@ func (s *KafkaExporterService) GetTopicPartitionDetails(ctx context.Context, clu
 	}
 
 	return runAdminQuery(ctx, adminClient, adminClient.GetTopicPartitionDetails)
+}
+
+// GetTopicPartitionDetailsWithAdmin 基于池化共享 AdminClient 查询分区详情（Task 11.1）。
+func (s *KafkaExporterService) GetTopicPartitionDetailsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient) ([]kafka.TopicPartitionInfo, error) {
+	return runPooledQuery(ctx, adminClient.GetTopicPartitionDetails)
 }
 
 // GetTopicPartitionOffsets 获取 Topic 分区的 LogEndOffset
@@ -659,6 +931,13 @@ func (s *KafkaExporterService) GetTopicPartitionOffsets(ctx context.Context, clu
 	})
 }
 
+// GetTopicPartitionOffsetsWithAdmin 基于池化共享 AdminClient 获取 LogEndOffset（Task 11.1）。
+func (s *KafkaExporterService) GetTopicPartitionOffsetsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
+	return runPooledQuery(ctx, func() (map[string]map[int32]int64, error) {
+		return adminClient.GetTopicPartitionOffsetsContext(ctx, topicPartitions)
+	})
+}
+
 // GetTopicPartitionStartOffsets 获取 Topic 分区的 LogStartOffset（最旧偏移量）
 func (s *KafkaExporterService) GetTopicPartitionStartOffsets(ctx context.Context, clusterID int64, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
 	adminClient, err := s.getAdminClient(ctx, clusterID)
@@ -667,6 +946,13 @@ func (s *KafkaExporterService) GetTopicPartitionStartOffsets(ctx context.Context
 	}
 
 	return runAdminQuery(ctx, adminClient, func() (map[string]map[int32]int64, error) {
+		return adminClient.GetTopicPartitionStartOffsetsContext(ctx, topicPartitions)
+	})
+}
+
+// GetTopicPartitionStartOffsetsWithAdmin 基于池化共享 AdminClient 获取 LogStartOffset（Task 11.1）。
+func (s *KafkaExporterService) GetTopicPartitionStartOffsetsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
+	return runPooledQuery(ctx, func() (map[string]map[int32]int64, error) {
 		return adminClient.GetTopicPartitionStartOffsetsContext(ctx, topicPartitions)
 	})
 }

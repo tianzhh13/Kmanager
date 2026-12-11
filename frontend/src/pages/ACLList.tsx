@@ -281,9 +281,17 @@ const ACLList: React.FC = () => {
         }
         await createACL(payload)
       }
-      message.success(`成功设置 ${operations.length} 条权限规则`)
-      setAclModalVisible(false)
-      aclForm.resetFields()
+	      message.success(`成功设置 ${operations.length} 条权限规则`)
+	      if (selectedUsername) {
+	        try {
+	          const acls = await getUserACLsFromKafka(selectedClusterId, `User:${selectedUsername}`)
+	          setUserAcls(acls)
+	          if (expandedUser === selectedUsername) setExpandedAcls(acls)
+	        } catch { /* 刷新失败时保留成功提示 */ }
+	      }
+	      setAclModalVisible(false)
+	      aclForm.resetFields()
+
     } catch (error: any) {
       const errorMsg = error?.response?.data?.error || error?.message || '权限设置失败'
       message.error(errorMsg)
@@ -299,11 +307,13 @@ const ACLList: React.FC = () => {
 
   const gridCols = '2fr 1fr 1.2fr 1.2fr 240px'
 
-  const getResourceTypeColor = (type: string): 'orange' | 'blue' | 'purple' => {
-    if (type === 'Topic') return 'orange'
-    if (type === 'Group') return 'blue'
-    return 'purple'
-  }
+	const getResourceTypeColor = (type: string): 'orange' | 'blue' | 'purple' => {
+	  const normalized = type?.toLowerCase()
+	  if (normalized === 'topic') return 'orange'
+	  if (normalized === 'group') return 'blue'
+	  return 'purple'
+	}
+
 
   return (
     <div>

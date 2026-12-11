@@ -251,9 +251,18 @@ const ClusterACLs: React.FC = () => {
           principal: values.principal, operation: op, permission_type: values.permission,
         })
       }
-      message.success(`成功设置 ${operations.length} 条权限规则`)
-      setAclModalVisible(false)
-      aclForm.resetFields()
+	      message.success(`成功设置 ${operations.length} 条权限规则`)
+	      // 创建成功后立即从 Kafka 刷新，避免依赖手动刷新或重新进入页面。
+	      if (selectedUsername) {
+	        try {
+	          const acls = await getUserACLsFromKafka(selectedClusterId, `User:${selectedUsername}`)
+	          setUserAcls(acls)
+	          if (expandedUser === selectedUsername) setExpandedAcls(acls)
+	        } catch { /* 刷新失败时保留刚才的成功提示 */ }
+	      }
+	      setAclModalVisible(false)
+	      aclForm.resetFields()
+
     } catch (error: any) { message.error(error?.response?.data?.error || error?.message || '权限设置失败') }
   }
 
@@ -276,11 +285,13 @@ const ClusterACLs: React.FC = () => {
     (viewFilterName === 'all' || a.resource_name === viewFilterName)
   ), [userAcls, viewFilterType, viewFilterName])
 
-  const getResourceTypeColor = (type: string): 'orange' | 'blue' | 'purple' => {
-    if (type === 'Topic') return 'orange'
-    if (type === 'Group') return 'blue'
-    return 'purple'
-  }
+	const getResourceTypeColor = (type: string): 'orange' | 'blue' | 'purple' => {
+	  const normalized = type?.toLowerCase()
+	  if (normalized === 'topic') return 'orange'
+	  if (normalized === 'group') return 'blue'
+	  return 'purple'
+	}
+
 
   return (
     <div>
@@ -413,12 +424,13 @@ const ClusterACLs: React.FC = () => {
             style={{ width: 140 }}
             value={viewFilterType}
             onChange={(v) => { setViewFilterType(v); setViewFilterName('all') }}
-            options={[
-              { value: 'all', label: '全部类型' },
-              { value: 'Topic', label: 'Topic' },
-              { value: 'Group', label: 'Group' },
-              { value: 'Cluster', label: 'Cluster' },
-            ]}
+	            options={[
+	              { value: 'all', label: '全部类型' },
+	              { value: 'topic', label: 'Topic' },
+	              { value: 'group', label: 'Group' },
+	              { value: 'cluster', label: 'Cluster' },
+	            ]}
+
           />
           <Select
             style={{ width: 300 }}

@@ -13,16 +13,26 @@ import (
 	"kafka-management-platform/internal/logger"
 	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/service/monitor"
+	"kafka-management-platform/pkg/kafka"
 	"kafka-management-platform/pkg/victoriametrics"
 )
+
+// topicConsumerGroupDescriptions 消费组描述获取分发（Task 11.1）：
+// adminClient 非 nil 走池化共享连接，否则独立建连回退。
+func (c *Collector) topicConsumerGroupDescriptions(ctx context.Context, clusterID int64, groupIDs []string, adminClient *kafka.AdminClient) (map[string]*monitor.ConsumerGroupDescription, error) {
+	if adminClient != nil {
+		return c.monitorSvc.GetConsumerGroupDescriptionsWithAdmin(ctx, adminClient, groupIDs)
+	}
+	return c.monitorSvc.GetConsumerGroupDescriptions(ctx, clusterID, groupIDs)
+}
 
 // 消费组事件表保留时长（超期自动清理）
 const consumerGroupEventRetention = 30 * 24 * time.Hour
 
 // collectConsumerGroupActivity 采集消费组活动（状态机/提交时间/重平衡事件）并写入数据库。
 // 每轮与上一轮活动表对比生成事件（状态迁移/重平衡/成员变更/创建/删除），
-// 返回写入 VM 的消费组状态指标。
-func (c *Collector) collectConsumerGroupActivity(ctx context.Context, cluster *models.Cluster, groups []*monitor.ConsumerGroupInfo) ([]victoriametrics.Metric, error) {
+// 返回写入 VM 的消费组状态指标。adminClient 非 nil 时复用池化连接（Task 11.1）。
+func (c *Collector) collectConsumerGroupActivity(ctx context.Context, cluster *models.Cluster, groups []*monitor.ConsumerGroupInfo, adminClient *kafka.AdminClient) ([]victoriametrics.Metric, error) {
 	// 1. 过滤内部组，取完整描述（状态/成员/协议）
 	now := time.Now()
 	groupIDs := make([]string, 0, len(groups))
@@ -36,7 +46,7 @@ func (c *Collector) collectConsumerGroupActivity(ctx context.Context, cluster *m
 
 	describeStart := time.Now()
 	logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "consumer_group_descriptions", "groups", len(groupIDs))
-	descByGroup, err := c.monitorSvc.GetConsumerGroupDescriptions(ctx, cluster.ClusterID, groupIDs)
+	descByGroup, err := c.topicConsumerGroupDescriptions(ctx, cluster.ClusterID, groupIDs, adminClient)
 	logger.Debug("Collector stage completed", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "consumer_group_descriptions", "elapsed", time.Since(describeStart), "groups", len(descByGroup), "error", err)
 	if err != nil {
 		return nil, fmt.Errorf("failed to describe consumer groups: %w", err)

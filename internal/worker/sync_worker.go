@@ -2,8 +2,12 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"kafka-management-platform/internal/config"
@@ -24,7 +28,18 @@ const (
 	retryInterval = 10 * time.Second
 	// 集群同步最大并发数
 	maxSyncConcurrency = 10
+	// 池化 Admin Client 的最大复用次数：超过后主动重建。
+	// 复用连接的同步链路易受"对端静默回收"影响（LB/防火墙或 broker
+	// connections.max.idle.ms 超时断开，本端无感知，下次写才报 broken pipe/EOF）；
+	// 定期重建可保证不会长期命中旧连接。
+	adminClientMaxReuse = 100
 )
+
+// pooledAdminClient 池化的 Admin Client，附带复用计数用于周期性轮换
+type pooledAdminClient struct {
+	client *kafka.AdminClient
+	uses   int
+}
 
 // SyncWorker 数据同步 Worker
 // 负责 Topic/ACL 元数据同步和审计日志清理，指标采集已迁移至独立 Collector 进程
@@ -35,7 +50,7 @@ type SyncWorker struct {
 	aclRepo         repository.ACLRepository
 	auditLogRepo    repository.AuditLogRepository
 	encryptSvc      *encryption.Service
-	adminPool       sync.Map // map[int64]*kafka.AdminClient
+	adminPool       sync.Map // map[int64]*pooledAdminClient
 	kerberosBaseDir string
 	syncInterval    time.Duration // 同步间隔
 	stopCh          chan struct{}
@@ -60,7 +75,11 @@ func NewSyncWorker(
 		}
 	}
 
-	kerberosBaseDir := "./kerberos"
+	// base dir 来自统一配置源 kerberos.base_dir（Task 15.2）
+	kerberosBaseDir := cfg.Kerberos.BaseDir
+	if kerberosBaseDir == "" {
+		kerberosBaseDir = "./kerberos"
+	}
 
 	// 从配置读取同步间隔，默认 30 秒
 	syncInterval := 30 * time.Second
@@ -104,8 +123,8 @@ func (w *SyncWorker) Stop() error {
 
 	// 关闭所有 Admin Client
 	w.adminPool.Range(func(key, value interface{}) bool {
-		if client, ok := value.(*kafka.AdminClient); ok {
-			client.Close()
+		if pooled, ok := value.(*pooledAdminClient); ok {
+			pooled.client.Close()
 		}
 		w.adminPool.Delete(key)
 		return true
@@ -176,15 +195,55 @@ func (w *SyncWorker) syncClusterWithRetry(ctx context.Context, clusterID int64) 
 		syncCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		err := w.SyncCluster(syncCtx, clusterID)
 		cancel()
-		if err != nil {
-			lastErr = err
-			logger.Warn("Failed to sync cluster, retrying", "attempt", i+1, "max_retries", maxRetries, "cluster_id", clusterID, "error", err)
-			time.Sleep(retryInterval)
+		if err == nil {
+			return
+		}
+		lastErr = err
+
+		isLast := i == maxRetries-1
+		if isLast {
+			break
+		}
+
+		if isTransientNetworkError(err) {
+			// 半开连接/连接被对端回收属于可预期抖动：连接已从池中移除，
+			// 立即用新连接重试即可，不必等固定退避
+			logger.Warn("Transient kafka connection error, retrying immediately",
+				"attempt", i+1, "max_retries", maxRetries, "cluster_id", clusterID, "error", err)
 			continue
 		}
-		return
+
+		logger.Warn("Failed to sync cluster, retrying", "attempt", i+1, "max_retries", maxRetries, "cluster_id", clusterID, "error", err)
+		select {
+		case <-time.After(retryInterval):
+		case <-w.stopCh:
+			return
+		}
 	}
 	logger.Error("Failed to sync cluster after retries", "cluster_id", clusterID, "max_retries", maxRetries, "error", lastErr)
+}
+
+// isTransientNetworkError 判断是否为连接级偶发抖动（对端静默回收连接、半开连接等）。
+// 这类错误重建连接后通常立即恢复，不需要退避也不需要按故障告警。
+func isTransientNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := err.Error()
+	for _, keyword := range []string{
+		"EOF",
+		"broken pipe",
+		"connection reset by peer",
+		"use of closed network connection",
+	} {
+		if strings.Contains(msg, keyword) {
+			return true
+		}
+	}
+	return false
 }
 
 // runLogCleanup 运行日志清理
@@ -241,17 +300,24 @@ func (w *SyncWorker) SyncCluster(ctx context.Context, clusterID int64) error {
 		return fmt.Errorf("failed to get admin client: %w", err)
 	}
 
+	// 保活所有 broker 连接：同步请求每轮只触到少数 broker，其余连接容易被
+	// broker 按 connections.max.idle.ms 回收，导致下次使用时 EOF/broken pipe
+	adminClient.KeepAliveBrokers()
+
 	// 同步 Topics
 	if err := w.syncTopics(ctx, adminClient, clusterID); err != nil {
-		logger.Error("Failed to sync topics", "cluster_id", clusterID, "error", err)
+		if !isTransientNetworkError(err) {
+			logger.Error("Failed to sync topics", "cluster_id", clusterID, "error", err)
+		}
 		// 连接可能已损坏，从池中移除，触发下次重试时重建连接
 		w.RemoveAdminClient(clusterID)
 		return fmt.Errorf("failed to sync topics: %w", err)
 	}
-
 	// 同步 ACLs
 	if err := w.syncACLs(ctx, adminClient, clusterID); err != nil {
-		logger.Error("Failed to sync ACLs", "cluster_id", clusterID, "error", err)
+		if !isTransientNetworkError(err) {
+			logger.Error("Failed to sync ACLs", "cluster_id", clusterID, "error", err)
+		}
 		// 连接可能已损坏，从池中移除，触发下次重试时重建连接
 		w.RemoveAdminClient(clusterID)
 		return fmt.Errorf("failed to sync ACLs: %w", err)
@@ -342,7 +408,7 @@ func (w *SyncWorker) syncACLs(ctx context.Context, adminClient *kafka.AdminClien
 	// 注意：不能使用空的 AclFilter{}，因为零值是 Unknown 类型，某些 Kafka 版本不支持
 	kafkaACLs, err := adminClient.ListACLs(sarama.AclFilter{
 		ResourceType:              sarama.AclResourceAny,
-		ResourcePatternTypeFilter: sarama.AclPatternAny,
+		ResourcePatternTypeFilter: sarama.AclPatternMatch,
 		Operation:                 sarama.AclOperationAny,
 		PermissionType:            sarama.AclPermissionAny,
 	})
@@ -458,15 +524,21 @@ func (w *SyncWorker) getAdminClient(cluster *models.Cluster) (*kafka.AdminClient
 	}
 
 	// 先从池中获取
-	if client, exists := w.adminPool.Load(cluster.ClusterID); exists {
-		adminClient := client.(*kafka.AdminClient)
+	if value, exists := w.adminPool.Load(cluster.ClusterID); exists {
+		pooled := value.(*pooledAdminClient)
 		// 测试连接是否有效
-		if err := adminClient.TestConnection(); err == nil {
-			return adminClient, nil
+		if err := pooled.client.TestConnection(); err == nil {
+			pooled.uses++
+			// 复用超过阈值后主动轮换，避免长期复用同一组连接反复命中对端静默回收
+			if pooled.uses <= adminClientMaxReuse {
+				return pooled.client, nil
+			}
+			logger.Info("Admin client reached max reuse, rotating", "cluster_id", cluster.ClusterID, "uses", pooled.uses)
+		} else {
+			logger.Info("Admin client stale, recreating", "cluster_id", cluster.ClusterID)
 		}
-		// 连接失效，关闭旧连接并从池中移除
-		logger.Info("Admin client stale, recreating", "cluster_id", cluster.ClusterID)
-		adminClient.Close()
+		// 连接失效或需要轮换，关闭旧连接并从池中移除
+		pooled.client.Close()
 		w.adminPool.Delete(cluster.ClusterID)
 	}
 
@@ -477,15 +549,15 @@ func (w *SyncWorker) getAdminClient(cluster *models.Cluster) (*kafka.AdminClient
 	}
 
 	// 存入池中
-	w.adminPool.Store(cluster.ClusterID, client)
+	w.adminPool.Store(cluster.ClusterID, &pooledAdminClient{client: client})
 	return client, nil
 }
 
 // RemoveAdminClient 从连接池中移除 Admin Client
 func (w *SyncWorker) RemoveAdminClient(clusterID int64) {
-	if client, exists := w.adminPool.LoadAndDelete(clusterID); exists {
-		if c, ok := client.(*kafka.AdminClient); ok {
-			c.Close()
+	if value, exists := w.adminPool.LoadAndDelete(clusterID); exists {
+		if pooled, ok := value.(*pooledAdminClient); ok {
+			pooled.client.Close()
 		}
 	}
 }

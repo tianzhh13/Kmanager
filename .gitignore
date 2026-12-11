@@ -19,6 +19,10 @@ coverage.html
 vendor/
 kerberos/
 
+# 本地构建缓存（GOCACHE / npm cache 重定向目录，勿提交）
+.gocache/
+.npmcache/
+
 # Go workspace file
 go.work
 

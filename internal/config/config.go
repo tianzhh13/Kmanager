@@ -19,6 +19,7 @@ type Config struct {
 	Session         SessionConfig         `mapstructure:"session"`
 	Cookie          CookieConfig          `mapstructure:"cookie"`
 	CORS            CORSConfig            `mapstructure:"cors"`
+	Kerberos        KerberosConfig        `mapstructure:"kerberos"`
 }
 
 // CookieConfig Cookie 配置
@@ -32,6 +33,11 @@ type CookieConfig struct {
 // CORSConfig CORS 配置
 type CORSConfig struct {
 	AllowedOrigins []string `mapstructure:"allowed_origins"` // 允许的跨域来源列表
+}
+
+// KerberosConfig Kerberos 相关配置（Task 15.2：base dir 单一配置源，替代散落硬编码 "./kerberos"）
+type KerberosConfig struct {
+	BaseDir string `mapstructure:"base_dir"` // keytab/config 落盘根目录，默认 ./kerberos
 }
 
 // SessionConfig 会话配置
@@ -101,10 +107,17 @@ type LogConfig struct {
 }
 
 // VictoriaMetricsConfig VictoriaMetrics 配置
+// URL 语义统一（单机版默认）：
+//   - write_url = 完整导入路径，单机版为 http://<host>:8428/api/v1/import/prometheus
+//     （集群版 vmcluster 改为 vminsert 地址，如 http://vminsert:8480/insert/0/prometheus）
+//   - query_url = base URL，client 自动拼接 /api/v1/query 与 /api/v1/query_range
+//     （集群版改为 vmselect 地址，如 http://vmselect:8481/select/0/prometheus）
 type VictoriaMetricsConfig struct {
-	WriteURL string `mapstructure:"write_url"` // 写入地址，如 http://localhost:8428/insert/0/prometheus
-	QueryURL string `mapstructure:"query_url"` // 查询地址，如 http://localhost:8428/select/0/prometheus
-	Enabled  bool   `mapstructure:"enabled"`   // 是否启用
+	WriteURL     string `mapstructure:"write_url"`     // 写入地址：完整导入路径（单机版默认 http://localhost:8428/api/v1/import/prometheus）
+	QueryURL     string `mapstructure:"query_url"`     // 查询地址：base URL（client 拼 /api/v1/query(_range)，单机版默认 http://localhost:8428）
+	Enabled      bool   `mapstructure:"enabled"`       // 是否启用
+	QueryTimeout int    `mapstructure:"query_timeout"` // VM 查询/写入 HTTP 超时，单位秒，默认 30
+	WriteRetry   int    `mapstructure:"write_retry"`   // 写失败最大重试次数（封顶 2，退避 100ms/500ms），默认 2
 }
 
 // Load 加载配置
@@ -187,10 +200,12 @@ func setDefaults() {
 	viper.SetDefault("log.max_age", 30)
 	viper.SetDefault("log.compress", true)
 
-	// VictoriaMetrics 默认配置
-	viper.SetDefault("victoriametrics.write_url", "http://localhost:8428/insert/0/prometheus")
-	viper.SetDefault("victoriametrics.query_url", "http://localhost:8428/select/0/prometheus")
+	// VictoriaMetrics 默认配置（单机版语义：write_url=完整导入路径，query_url=base URL）
+	viper.SetDefault("victoriametrics.write_url", "http://localhost:8428/api/v1/import/prometheus")
+	viper.SetDefault("victoriametrics.query_url", "http://localhost:8428")
 	viper.SetDefault("victoriametrics.enabled", true)
+	viper.SetDefault("victoriametrics.query_timeout", 30) // 查询/写入 HTTP 超时（秒）
+	viper.SetDefault("victoriametrics.write_retry", 2)    // 写失败最大重试次数
 
 	// SyncWorker 默认配置
 	viper.SetDefault("syncworker.interval", 30)
@@ -207,6 +222,9 @@ func setDefaults() {
 
 	// CORS 默认配置
 	viper.SetDefault("cors.allowed_origins", []string{})
+
+	// Kerberos 默认配置
+	viper.SetDefault("kerberos.base_dir", "./kerberos")
 
 	// Cookie 默认配置
 	viper.SetDefault("cookie.path", "/")

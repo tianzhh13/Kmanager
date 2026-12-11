@@ -51,8 +51,14 @@ cors:
 
 victoriametrics:
   enabled: true
-  write_url: "http://localhost:8428/insert/0/prometheus"  # 指标写入地址
-  query_url: "http://localhost:8428/select/0/prometheus"  # 指标查询地址
+  # write_url：完整导入路径。单机版默认 /api/v1/import/prometheus；
+  # 集群版（vmcluster）改为 vminsert 地址，如 http://vminsert:8480/insert/0/prometheus
+  write_url: "http://localhost:8428/api/v1/import/prometheus"  # 指标写入地址
+  # query_url：base URL（client 自动拼接 /api/v1/query 与 /api/v1/query_range，勿带路径后缀）；
+  # 集群版（vmcluster）改为 vmselect 地址，如 http://vmselect:8481/select/0/prometheus
+  query_url: "http://localhost:8428"  # 指标查询 base 地址
+  query_timeout: 30  # VM 查询/写入 HTTP 超时，单位秒
+  write_retry: 2     # 写失败最大重试次数（封顶 2，退避 100ms/500ms）
 
 # 数据同步 Worker（Topic/ACL 元数据同步 + 审计日志清理）
 syncworker:
@@ -65,6 +71,10 @@ cookie:
   secure: false      # 是否仅 HTTPS 发送，生产环境应为 true
   same_site: "Lax"   # Strict, Lax, None（生产 HTTPS + 跨域需设为 None）
   path: "/"          # Cookie 路径
+
+# Kerberos keytab/jaas 落盘根目录（server 与 collector 共用；留空默认 ./kerberos）
+kerberos:
+  base_dir: "./kerberos"
 
 # 独立数据采集器（指标采集，独立进程运行）
 # 启动方式: go run ./cmd/collector/main.go

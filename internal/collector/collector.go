@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kafka-management-platform/internal/config"
 	"kafka-management-platform/internal/logger"
+	platformmetrics "kafka-management-platform/internal/metrics"
 	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/repository"
 	"kafka-management-platform/internal/service/monitor"
@@ -61,13 +63,21 @@ func NewCollector(cfg *config.Config, clusterRepo repository.ClusterRepository, 
 		}
 	}
 
-	vmClient := victoriametrics.NewClient(
+	vmClient := victoriametrics.NewClientWithOptions(
 		cfg.VictoriaMetrics.WriteURL,
 		cfg.VictoriaMetrics.QueryURL,
 		cfg.VictoriaMetrics.Enabled,
+		victoriametrics.ClientOptions{
+			QueryTimeout: time.Duration(cfg.VictoriaMetrics.QueryTimeout) * time.Second,
+			WriteRetry:   cfg.VictoriaMetrics.WriteRetry,
+		},
 	)
 
-	kerberosBaseDir := "./kerberos"
+	// base dir 来自统一配置源 kerberos.base_dir（Task 15.2）
+	kerberosBaseDir := cfg.Kerberos.BaseDir
+	if kerberosBaseDir == "" {
+		kerberosBaseDir = "./kerberos"
+	}
 	monitorSvc := monitor.NewService(clusterRepo, encryptSvc, vmClient, kerberosBaseDir)
 
 	concurrency := cfg.Collector.Concurrency
@@ -150,10 +160,10 @@ func (c *Collector) Stop() error {
 		logger.Info("Stopping collector...")
 		c.cancel()
 
-		// 关闭所有 Admin Client
+		// 关闭所有 Admin Client（池化连接统一回收）
 		c.adminPool.Range(func(key, value interface{}) bool {
-			if client, ok := value.(*kafka.AdminClient); ok {
-				client.Close()
+			if pooled, ok := value.(*pooledAdminClient); ok && pooled.client != nil {
+				pooled.client.Close()
 			}
 			c.adminPool.Delete(key)
 			return true
@@ -163,6 +173,106 @@ func (c *Collector) Stop() error {
 	c.wg.Wait()
 	logger.Info("Collector stopped")
 	return nil
+}
+
+// ── AdminClient 连接池（Task 11.1 / design D8/REQ-F1）────────────────────────
+// 对齐 sync_worker.pooledAdminClient 模式：按 cluster_id 缓存，TestConnection 探活，
+// 复用超过阈值主动轮换（避免长期复用同一组连接反复命中对端静默回收）。
+// client 由池持有——单轮采集只借用（defer release），不关闭。
+
+const adminClientMaxReuse = 100
+
+type pooledAdminClient struct {
+	client   *kafka.AdminClient
+	uses     int
+	borrows  atomic.Int64  // 在借计数：>0 时其他 goroutine 正在使用，本条目不可关闭
+	creating chan struct{} // 非 nil：其他 goroutine 正在建连，等待其完成
+	closed   atomic.Bool   // 关闭权唯一化：失效/轮换/Stop 竞争时只关一次
+}
+
+// retire 从池语义上淘汰该条目：置 closed 标记并仅在无借用者时立即关闭。
+// 有借用者在途时不关闭——最后一个 release（见 releaseAdminClient）负责关闭本 client。
+func (p *pooledAdminClient) retire() {
+	p.closed.Store(true)
+	if p.borrows.Load() == 0 && p.client != nil {
+		p.client.Close()
+	}
+}
+
+// acquireAdminClient 获取集群的池化 AdminClient。返回 (client, ok)；
+// ok=false 表示建连失败或等待超时，调用方应回退独立建连路径（与原行为一致）。
+func (c *Collector) acquireAdminClient(ctx context.Context, cluster *models.Cluster) (*kafka.AdminClient, bool) {
+	for {
+		value, exists := c.adminPool.Load(cluster.ClusterID)
+		if !exists {
+			entry := &pooledAdminClient{creating: make(chan struct{})}
+			if actual, loaded := c.adminPool.LoadOrStore(cluster.ClusterID, entry); loaded {
+				value = actual // 他人抢先建条目，转入其等待/复用分支
+			} else {
+				client, err := c.monitorSvc.CreateAdminClientForCluster(ctx, cluster.ClusterID)
+				close(entry.creating)
+				if err != nil {
+					c.adminPool.Delete(cluster.ClusterID)
+					logger.Warn("Failed to create pooled admin client", "component", "collector", "cluster_id", cluster.ClusterID, "error", err)
+					return nil, false
+				}
+				entry.client = client
+				entry.uses = 1
+				logger.Debug("Pooled admin client created", "component", "collector", "cluster_id", cluster.ClusterID)
+				return client, true
+			}
+		}
+
+		pooled, ok := value.(*pooledAdminClient)
+		if !ok {
+			return nil, false
+		}
+		if pooled.creating != nil {
+			select {
+			case <-pooled.creating:
+			case <-ctx.Done():
+				return nil, false
+			}
+		}
+		if pooled.client == nil {
+			// 建连失败的占位条目已被清理；若仍残留则移除后重试一轮
+			c.adminPool.CompareAndDelete(cluster.ClusterID, pooled)
+			continue
+		}
+		if err := pooled.client.TestConnection(); err != nil {
+			logger.Info("Pooled admin client stale, recreating", "component", "collector", "cluster_id", cluster.ClusterID, "error", err)
+			c.adminPool.Delete(cluster.ClusterID)
+			pooled.retire()
+			continue
+		}
+		pooled.uses++
+		if pooled.uses > adminClientMaxReuse {
+			logger.Info("Pooled admin client reached max reuse, rotating", "component", "collector", "cluster_id", cluster.ClusterID, "uses", pooled.uses)
+			c.adminPool.Delete(cluster.ClusterID)
+			pooled.retire()
+			continue
+		}
+		pooled.borrows.Add(1)
+		return pooled.client, true
+	}
+}
+
+// releaseAdminClient 归还借用引用。正常情况（条目仍在池中且指向同一 client）为 no-op——
+// 连接归池所有、跨轮复用，由 Stop/轮换路径统一关闭。条目在借用期间被替换或移除时，
+// 借出方必须自行关闭本 client，否则连接泄漏（原 per-call Close 语义的等价替代）。
+func (c *Collector) releaseAdminClient(clusterID int64, client *kafka.AdminClient) {
+	if client == nil {
+		return
+	}
+	value, exists := c.adminPool.Load(clusterID)
+	if exists {
+		if pooled, ok := value.(*pooledAdminClient); ok && pooled.client == client && !pooled.closed.Load() {
+			pooled.borrows.Add(-1) // 仍在池中：不关闭，跨轮复用
+			return
+		}
+	}
+	// 条目已淘汰/换指向：借出方负责关闭（幂等保护下双关无害，Close 返回 error 被忽略）
+	client.Close()
 }
 
 // runLoop 定期刷新集群列表并将集群任务放入有界 worker 池。
@@ -202,12 +312,18 @@ func (c *Collector) runWorker() {
 		}
 
 		start := time.Now()
+		lagFailsBefore := monitor.FailureStats().EndOffsetFetchFailures() + monitor.FailureStats().GroupMetaFailures()
 		metricCount, err := c.collectCluster(c.ctx, cluster)
+		lagFailsDelta := monitor.FailureStats().EndOffsetFetchFailures() + monitor.FailureStats().GroupMetaFailures() - lagFailsBefore
 		if err != nil {
 			logger.Error("Failed to collect cluster", "component", "collector", "cluster_id", cluster.ClusterID, "cluster_name", cluster.ClusterName, "elapsed", time.Since(start), "error", err)
 		} else {
 			logger.Info("Cluster collection completed", "component", "collector", "cluster_id", cluster.ClusterID, "cluster_name", cluster.ClusterName, "metrics", metricCount, "elapsed", time.Since(start))
 		}
+
+		// Task 12.3（REQ-E1）：每集群更新进程内自指标快照，并把 kmanager_collector_*
+		// 序列随本轮业务数据写入 VM（app="kmanager" 标签与 PromQL 注册表约定一致）。
+		c.recordSelfMetrics(time.Since(start), metricCount, err != nil, lagFailsDelta)
 
 		c.jobsMu.Lock()
 		delete(c.scheduledClusters, cluster.ClusterID)
@@ -235,6 +351,32 @@ func (c *Collector) enqueueCluster(cluster *models.Cluster) bool {
 	c.scheduledClusters[cluster.ClusterID] = struct{}{}
 	c.jobs = append(c.jobs, cluster)
 	return true
+}
+
+// recordSelfMetrics 每集群采集结束后更新自观测快照（Task 12.3 / REQ-E1）：
+// gauge/counter 走进程内注册表（GET /metrics 暴露），同时把当前快照转换为
+// kmanager_collector_* 序列写入 VM，供 VM 侧长期留存与告警查询。
+// VM 写失败仅记日志——自指标不得影响业务采集。
+func (c *Collector) recordSelfMetrics(roundDuration time.Duration, seriesWritten int, vmWriteFailed bool, lagFetchFailures int64) {
+	platformmetrics.RecordCollectorRound(platformmetrics.CollectorSnapshot{
+		RoundDurationSeconds: roundDuration.Seconds(),
+		SeriesWritten:        int64(seriesWritten),
+		VMWriteFailed:        vmWriteFailed,
+		LagFetchFailures:     lagFetchFailures,
+	})
+
+	if c.vmClient == nil || !c.vmClient.IsEnabled() {
+		return
+	}
+	self := platformmetrics.BuildSelfMetrics(map[string]string{"app": "kmanager"})
+	if len(self) == 0 {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.vmClient.Write(writeCtx, self); err != nil {
+		logger.Warn("Failed to write collector self metrics", "component", "collector", "error", err)
+	}
 }
 
 func (c *Collector) dequeueCluster() *models.Cluster {
@@ -319,6 +461,19 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 	jmxCtx, cancelJMX := context.WithTimeout(clusterCtx, c.jmxTimeout)
 	defer cancelJMX()
 
+	// Task 11.1（design D8/REQ-F1）：单轮采集复用一个池化 AdminClient，
+	// 消除每调用一次建一个连接的连接风暴；获取失败回退独立建连路径（与原行为一致）。
+	adminClient, pooled := c.acquireAdminClient(adminCtx, cluster)
+	if !pooled {
+		logger.Debug("Collector admin client not pooled; falling back to per-call clients", "component", "collector", "cluster_id", cluster.ClusterID)
+	} else {
+		// 常驻池化连接每轮保活（与 sync_worker 同理）：池化 client 的连接跨轮复用，
+		// 不常被业务请求触到的连接容易被 broker 按 connections.max.idle.ms 回收，
+		// 表现为 GetOffset 等请求静默失败 → end-offset/lag 序列整轮跳过（2026-12-11 修复）。
+		adminClient.KeepAliveBrokers()
+	}
+	defer c.releaseAdminClient(cluster.ClusterID, adminClient)
+
 	brokerMapReady := make(chan map[string]int, 1)
 	jmxResult := make(chan jmxCollectionResult, 1)
 	go func() {
@@ -339,7 +494,13 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 	// 只取 Kafka Admin 数据，避免等待 GetClusterMetrics 内部的 JMX 请求。
 	stageStart := time.Now()
 	logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "cluster_metrics")
-	metrics, err := c.monitorSvc.GetClusterKafkaMetrics(adminCtx, cluster.ClusterID)
+	var metrics *monitor.ClusterMetricsResponse
+	var err error
+	if adminClient != nil {
+		metrics, err = c.monitorSvc.GetClusterKafkaMetricsWithAdmin(adminCtx, cluster.ClusterID, adminClient)
+	} else {
+		metrics, err = c.monitorSvc.GetClusterKafkaMetrics(adminCtx, cluster.ClusterID)
+	}
 	logger.Debug("Collector stage completed", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "cluster_metrics", "elapsed", time.Since(stageStart), "error", err)
 	if err != nil {
 		logger.Warn("Failed to get cluster metadata", "cluster_id", cluster.ClusterID, "error", err)
@@ -356,7 +517,12 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 
 	stageStart = time.Now()
 	logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "partition_details")
-	partitionDetails, err := c.monitorSvc.GetTopicPartitionDetails(adminCtx, cluster.ClusterID)
+	var partitionDetails []kafka.TopicPartitionInfo
+	if adminClient != nil {
+		partitionDetails, err = c.monitorSvc.GetTopicPartitionDetailsWithAdmin(adminCtx, adminClient)
+	} else {
+		partitionDetails, err = c.monitorSvc.GetTopicPartitionDetails(adminCtx, cluster.ClusterID)
+	}
 	logger.Debug("Collector stage completed", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "partition_details", "elapsed", time.Since(stageStart), "count", len(partitionDetails), "error", err)
 	if err != nil {
 		logger.Warn("Failed to get partition details", "cluster_id", cluster.ClusterID, "error", err)
@@ -374,7 +540,7 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 		defer activityWG.Done()
 		stageStart := time.Now()
 		logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "admin_metrics")
-		adminMetrics, adminHealthy = c.collectAdminMetrics(adminCtx, cluster, partitionDetails, metrics)
+		adminMetrics, adminHealthy = c.collectAdminMetrics(adminCtx, cluster, partitionDetails, metrics, adminClient)
 		logger.Debug("Collector stage completed", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "admin_metrics", "elapsed", time.Since(stageStart), "metrics", len(adminMetrics))
 	}()
 	go func() {
@@ -384,7 +550,7 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 		}
 		stageStart := time.Now()
 		logger.Debug("Collector stage started", "component", "collector", "cluster_id", cluster.ClusterID, "stage", "consumer_group_activity", "groups", len(metrics.ConsumerGroups))
-		if m, err := c.collectConsumerGroupActivity(adminCtx, cluster, metrics.ConsumerGroups); err != nil {
+		if m, err := c.collectConsumerGroupActivity(adminCtx, cluster, metrics.ConsumerGroups, adminClient); err != nil {
 			logger.Warn("Failed to collect consumer group activity", "component", "collector", "cluster_id", cluster.ClusterID, "elapsed", time.Since(stageStart), "error", err)
 		} else {
 			activityMetrics = m
@@ -424,8 +590,15 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 		})
 	}
 
-	// 只有 AdminClient 与已配置的 JMX 两路同时不可用时才标记异常。
+	// 健康判定（REQ-A5）：AdminClient 探测失败即 unhealthy，无论 JMX 是否配置；
+	// Admin 正常但已配置的 JMX 不可用 → degraded。
 	healthStatus := evaluateClusterHealth(adminHealthy, jmxConfigured, jmxCollected.available)
+
+	// JMX 名字覆盖诊断（2026-12-11）：注册表查询名字必须在本轮实际写入的名字集合中，
+	// 缺失即 WARN 点名 key→名字（采集成功但图表空的典型根因，部署侧贴日志即可定位）。
+	if len(all) > 0 {
+		monitor.LogJMXNameCoverageGaps(cluster.ClusterID, all)
+	}
 
 	// 落库健康态。使用独立 DB deadline，避免 VM 写入超时影响健康状态更新。
 	if healthRepo, ok := c.clusterRepo.(repository.ClusterHealthRepository); ok {
@@ -454,12 +627,19 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 	return len(all), nil
 }
 
+// evaluateClusterHealth 判定集群健康态（REQ-A5 / design §4.3）：
+//   - AdminClient 探测失败即 Unhealthy（无论 JMX 是否配置）——AdminClient 是唯一必配
+//     探测源，其失败意味着元数据/偏移等核心采集全部不可用；
+//   - AdminClient 正常但已配置的 JMX 不可用 → Degraded；
+//   - 其余 → Healthy。
+//
+// 健康态字符串值不变，仅调整判定逻辑，前端展示与落库无需改动。
 func evaluateClusterHealth(adminHealthy, jmxConfigured, jmxAvailable bool) models.ClusterHealthStatus {
-	if adminHealthy && (!jmxConfigured || jmxAvailable) {
-		return models.ClusterHealthHealthy
-	}
-	if !adminHealthy && jmxConfigured && !jmxAvailable {
+	if !adminHealthy {
 		return models.ClusterHealthUnhealthy
 	}
-	return models.ClusterHealthDegraded
+	if jmxConfigured && !jmxAvailable {
+		return models.ClusterHealthDegraded
+	}
+	return models.ClusterHealthHealthy
 }

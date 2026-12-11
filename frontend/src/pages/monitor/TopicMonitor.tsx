@@ -6,7 +6,10 @@ import dayjs, { Dayjs } from 'dayjs'
 import DashboardGrid from '../../components/DashboardGrid'
 import { topicService } from '../../services/topic'
 import { usePromqlOverrides, useDefaultPromqls, PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
-import { ClusterMetricsResponse, metricsAPI, BatchQueryItem, extractInstantValue } from '../../services/metrics'
+import { ClusterMetricsResponse, metricsAPI, BatchQueryItemV2, extractInstantValue, VMQueryResponse } from '../../services/metrics'
+import { formatTimeLabel } from '../../utils/timeAxis'
+import { useAsyncLoad } from '../../hooks/useAsyncLoad'
+import { useAutoRefresh } from '../../hooks/useAutoRefresh'
 import {
   createAreaChartOption,
   createGroupedBarChartOption,
@@ -65,8 +68,15 @@ const TopicMonitor: React.FC<TopicMonitorProps> = ({ cluster, timeRange, quickRa
   const [consumerGroupLags, setConsumerGroupLags] = useState<Record<string, number>>({})
   const [cgLagLoading, setCgLagLoading] = useState(false)
   const initialConsumerGroupRef = useRef<string | null>(initialConsumerGroup || null)
+  // 竞态防护（Task 13.1）：useAsyncLoad 序号守卫取代原内联 seqRef——仅最新一次请求的结果落地，
+  // 旧响应（含错误/finally setState）全部丢弃
+  const { run: guardTopics } = useAsyncLoad()
+  const { run: guardMetrics } = useAsyncLoad()
+  const { run: guardLags } = useAsyncLoad()
+  // V2 迁移：查询走服务端注册表 key+args，前端不再拼 PromQL；q() 覆盖不再参与请求构造，
+  // PromqlDebugger 仅保留只读排查入口（overrides 不再影响实际查询）
   const { overrides, getQ, setOverride, resetOverride, resetAll } = usePromqlOverrides('topic_monitor')
-  const { q, defaultPromqls } = useDefaultPromqls(getQ)
+  const { defaultPromqls } = useDefaultPromqls(getQ)
 
   const queryLabels: Record<string, string> = {
     produce_rate: 'Topic 生产速率',
@@ -107,199 +117,226 @@ const TopicMonitor: React.FC<TopicMonitorProps> = ({ cluster, timeRange, quickRa
 
   const loadTopics = useCallback(async () => {
     if (!cluster) return
-    setTopicLoading(true)
-    try {
-      // 优先通过后端 API 获取 topic 列表（支持按角色权限过滤）
-      const res = await topicService.list(1, 1000, cluster.cluster_id)
-      const topicList = res.data || []
-      if (topicList.length > 0) {
-        const topicMap = new Map<string, TopicInfo>()
-        topicList.forEach((t: any) => {
-          topicMap.set(t.topic_name, { name: t.topic_name, partitions: t.partitions || 1, replication_factor: t.replication_factor || 1 })
-        })
-        setTopics(Array.from(topicMap.values()))
-      } else {
-        // 后端无数据时，从 VM 获取（兜底，但无权限过滤）
-        const now = dayjs()
-        const queries: BatchQueryItem[] = [{
-          id: 'topic_list',
-          query: `kafka_topic_partitions{app="kmanager",cluster_id="${cluster.cluster_id}"}`,
-          start: now.subtract(1, 'minute').unix(),
-          end: now.unix(),
-          step: '60s',
-        }]
-        const vmRes = await metricsAPI.batchQuery(queries)
-        const resp = vmRes.data.results['topic_list']
-        if (resp && resp.status === 'success') {
+    await guardTopics(async () => {
+      setTopicLoading(true)
+      try {
+        // 优先通过后端 API 获取 topic 列表（支持按角色权限过滤）
+        const res = await topicService.list(1, 1000, cluster.cluster_id)
+        const topicList = res.data || []
+        if (topicList.length > 0) {
           const topicMap = new Map<string, TopicInfo>()
-          resp.data.result.forEach((r: any) => {
-            const name = r.metric.topic
-            if (name && !topicMap.has(name)) {
-              const raw = r.value || (r.values && r.values[0])
-              const partitions = raw ? parseInt(raw[1]) || 1 : 1
-              topicMap.set(name, { name, partitions, replication_factor: 1 })
-            }
+          topicList.forEach((t: any) => {
+            topicMap.set(t.topic_name, { name: t.topic_name, partitions: t.partitions || 1, replication_factor: t.replication_factor || 1 })
           })
           setTopics(Array.from(topicMap.values()))
+        } else {
+          // 后端无数据时，从 VM 获取兜底（JMX 缺失场景需要）；经受控端点，服务端做 topic 权限校验
+          const now = dayjs()
+          const queries: BatchQueryItemV2[] = [{
+            id: 'topic_list',
+            key: 'topic_list',
+            start: now.subtract(1, 'minute').unix(),
+            end: now.unix(),
+            step: '60s',
+          }]
+          const vmRes = await metricsAPI.batchQueryV2(cluster.cluster_id, queries)
+          const resp = vmRes.data.results['topic_list']
+          if (resp && resp.status === 'success') {
+            const topicMap = new Map<string, TopicInfo>()
+            ;(resp.data?.result ?? []).forEach((r: any) => {
+              const name = r.metric.topic
+              if (name && !topicMap.has(name)) {
+                const raw = r.value || (r.values && r.values[0])
+                const partitions = raw ? parseInt(raw[1]) || 1 : 1
+                topicMap.set(name, { name, partitions, replication_factor: 1 })
+              }
+            })
+            setTopics(Array.from(topicMap.values()))
+          }
         }
+      } catch (error) {
+        console.error('Failed to load topics', error)
+      } finally {
+        setTopicLoading(false)
       }
-    } catch (error) {
-      console.error('Failed to load topics', error)
-    } finally {
-      setTopicLoading(false)
-    }
-  }, [cluster])
+    })
+  }, [cluster, guardTopics])
 
   const loadPartitionMetrics = useCallback(async () => {
     if (!cluster || !selectedTopic) return
-    setTopicLoading(true)
-    try {
-      const { start, end, step } = getTimeRange()
-      const clusterId = cluster.cluster_id
-      const s = start.unix(), e = end.unix()
+    await guardMetrics(async () => {
+      setTopicLoading(true)
+      try {
+        const { start, end, step } = getTimeRange()
+        const s = start.unix(), e = end.unix()
 
-      // 当时间范围超过 24 小时时，使用包含日期的格式，避免不同日期的相同时间点重叠
-      const durationHours = end.diff(start, 'hour', true)
-      const timeFormat = durationHours >= 24 ? 'MM-DD HH:mm' : 'HH:mm'
+        // 时间标签统一走公共 formatTimeLabel（≥24h 自动带日期，spec 6.2）
+        const durationHours = end.diff(start, 'hour', true)
 
-      const queries: BatchQueryItem[] = [
-        {
-          id: 'produce_rate',
-          query: q('produce_rate', `rate(kafka_topic_partition_current_offset{app="kmanager",cluster_id="${clusterId}",topic="${selectedTopic}"}[30s])`),
-          start: s, end: e, step,
-        },
-      ]
-
-      if (jmxAvailable) {
-        queries.push(
-          { id: 'log_size', query: q('log_size', `max by (partition) (kafka_log_log_size{app="kmanager",cluster_id="${clusterId}",topic="${selectedTopic}"})`), start: s, end: e, step },
-          { id: 'log_end_offset', query: q('log_end_offset', `max by (partition) (kafka_log_log_logendoffset{app="kmanager",cluster_id="${clusterId}",topic="${selectedTopic}"})`), start: s, end: e, step },
-          { id: 'isr_count', query: q('isr_count', `max by (partition) (kafka_cluster_partition_insyncreplicascount{app="kmanager",cluster_id="${clusterId}",topic="${selectedTopic}"})`), start: s, end: e, step },
-          { id: 'replica_count', query: q('replica_count', `max by (partition) (kafka_cluster_partition_replicascount{app="kmanager",cluster_id="${clusterId}",topic="${selectedTopic}"})`), start: s, end: e, step },
-          { id: 'under_replicated', query: q('under_replicated', `sum(kafka_cluster_partition_underreplicated{app="kmanager",cluster_id="${clusterId}",topic="${selectedTopic}"})`), start: s, end: e, step },
-        )
-      }
-
-      if (selectedConsumerGroup) {
-        queries.push(
+        // key+args 白名单模式（key 见 internal/service/monitor/promql.go Registry；
+        // topic/group 经服务端转义 + 白名单校验，cluster 由服务端按路由 :id 注入）
+        const queries: BatchQueryItemV2[] = [
           {
-            id: 'consume_rate',
-            query: q('consume_rate', `rate(kafka_consumergroup_current_offset{app="kmanager",cluster_id="${clusterId}",topic="${selectedTopic}",consumergroup="${selectedConsumerGroup}"}[30s])`),
+            id: 'produce_rate',
+            key: 'produce_rate',
             start: s, end: e, step,
+            args: { topic: selectedTopic },
           },
-          {
-            id: 'lag',
-            query: q('lag', `kafka_consumergroup_lag{app="kmanager",cluster_id="${clusterId}",topic="${selectedTopic}",consumergroup="${selectedConsumerGroup}"}`),
-            start: s, end: e, step,
-          },
-        )
-      }
+        ]
 
-      const res = await metricsAPI.batchQuery(queries)
-      const r = res.data.results
+        if (jmxAvailable) {
+          queries.push(
+            { id: 'log_size', key: 'log_size', start: s, end: e, step, args: { topic: selectedTopic } },
+            { id: 'log_end_offset', key: 'log_end_offset', start: s, end: e, step, args: { topic: selectedTopic } },
+            { id: 'isr_count', key: 'isr_count', start: s, end: e, step, args: { topic: selectedTopic } },
+            { id: 'replica_count', key: 'replica_count', start: s, end: e, step, args: { topic: selectedTopic } },
+            { id: 'under_replicated', key: 'under_replicated', start: s, end: e, step, args: { topic: selectedTopic } },
+          )
+        }
 
-      const parsePartitionMetrics = (result: any[]): PartitionMetric[] => {
-        const partitionMap = new Map<number, PartitionMetric>()
-        result.forEach(item => {
-          const partition = parseInt(item.metric.partition || '0')
-          partitionMap.set(partition, {
-            partition,
-            values: item.values.map((v: [number, string]) => ({ time: dayjs.unix(v[0]).format(timeFormat), value: parseFloat(v[1]) || 0 }))
+        if (selectedConsumerGroup) {
+          queries.push(
+            {
+              id: 'consume_rate',
+              key: 'consume_rate',
+              start: s, end: e, step,
+              args: { topic: selectedTopic, group: selectedConsumerGroup },
+            },
+            {
+              id: 'lag',
+              key: 'topicMonitor.lag', // Registry 与 BrokerMonitor 的 lag 同名，加页面前缀消歧
+              start: s, end: e, step,
+              args: { topic: selectedTopic, group: selectedConsumerGroup },
+            },
+          )
+        }
+
+        const res = await metricsAPI.batchQueryV2(cluster.cluster_id, queries)
+        const r = res.data.results
+
+        // error 响应（{status:'error'}）安全窄化为 undefined → 空结果 → 卡片显示「暂无数据」
+        const respOf = (id: string): VMQueryResponse | undefined => {
+          const resp = r[id]
+          return resp?.status === 'success' ? resp : undefined
+        }
+        const resultOf = (id: string) => respOf(id)?.data?.result ?? []
+
+        const parsePartitionMetrics = (result: Array<{ metric: Record<string, string>; values: Array<[number, string]> }>): PartitionMetric[] => {
+          const partitionMap = new Map<number, PartitionMetric>()
+          result.forEach(item => {
+            const partition = parseInt(item.metric.partition || '0')
+            partitionMap.set(partition, {
+              partition,
+              values: item.values.map((v: [number, string]) => ({ time: formatTimeLabel(v[0], durationHours), value: parseFloat(v[1]) || 0 }))
+            })
           })
+          return Array.from(partitionMap.values())
+        }
+
+        setPartitionMetrics({
+          produceRate: parsePartitionMetrics(resultOf('produce_rate')),
+          consumeRate: parsePartitionMetrics(resultOf('consume_rate')),
+          lag: parsePartitionMetrics(resultOf('lag')),
         })
-        return Array.from(partitionMap.values())
-      }
 
-      setPartitionMetrics({
-        produceRate: parsePartitionMetrics(r['produce_rate']?.data?.result || []),
-        consumeRate: parsePartitionMetrics(r['consume_rate']?.data?.result || []),
-        lag: parsePartitionMetrics(r['lag']?.data?.result || []),
-      })
+        setTopicLogSizeData(parsePartitionMetrics(resultOf('log_size')))
+        setTopicLogEndOffsetData(parsePartitionMetrics(resultOf('log_end_offset')))
+        setTopicIsrVsReplicaData({
+          isr: parsePartitionMetrics(resultOf('isr_count')),
+          replica: parsePartitionMetrics(resultOf('replica_count')),
+        })
 
-      setTopicLogSizeData(parsePartitionMetrics(r['log_size']?.data?.result || []))
-      setTopicLogEndOffsetData(parsePartitionMetrics(r['log_end_offset']?.data?.result || []))
-      setTopicIsrVsReplicaData({
-        isr: parsePartitionMetrics(r['isr_count']?.data?.result || []),
-        replica: parsePartitionMetrics(r['replica_count']?.data?.result || []),
-      })
+        setTopicUnderReplicatedCount(extractInstantValue(respOf('under_replicated')) ?? 0)
 
-      setTopicUnderReplicatedCount(extractInstantValue(r['under_replicated']) ?? 0)
-
-      const allParts = new Set<number>()
-      // Collect partitions from all available metric results
-      Object.values(r).forEach((result: any) => {
-        if (result?.data?.result) {
-          result.data.result.forEach((item: any) => {
-            if (item.metric.partition) allParts.add(parseInt(item.metric.partition))
-          })
+        const allParts = new Set<number>()
+        // Collect partitions from all available metric results
+        Object.values(r).forEach(result => {
+          if (result.status === 'success') {
+            ;(result.data?.result ?? []).forEach(item => {
+              if (item.metric.partition) allParts.add(parseInt(item.metric.partition))
+            })
+          }
+        })
+        // Fallback: if no partition data from metrics, generate from topic info
+        let partsList = Array.from(allParts).sort((a, b) => a - b)
+        if (partsList.length === 0) {
+          const topicInfo = topics.find(t => t.name === selectedTopic)
+          if (topicInfo && topicInfo.partitions > 0) {
+            partsList = Array.from({ length: topicInfo.partitions }, (_, i) => i)
+          }
         }
-      })
-      // Fallback: if no partition data from metrics, generate from topic info
-      let partsList = Array.from(allParts).sort((a, b) => a - b)
-      if (partsList.length === 0) {
-        const topicInfo = topics.find(t => t.name === selectedTopic)
-        if (topicInfo && topicInfo.partitions > 0) {
-          partsList = Array.from({ length: topicInfo.partitions }, (_, i) => i)
-        }
+        setAllPartitionsList(partsList)
+        if (selectedPartitions.length === 0) setSelectedPartitions(partsList)
+      } catch (error) {
+        console.error('Failed to load partition metrics', error)
+      } finally {
+        setTopicLoading(false)
       }
-      setAllPartitionsList(partsList)
-      if (selectedPartitions.length === 0) setSelectedPartitions(partsList)
-    } catch (error) {
-      console.error('Failed to load partition metrics', error)
-    } finally {
-      setTopicLoading(false)
-    }
-  }, [cluster, selectedTopic, selectedConsumerGroup, getTimeRange, jmxAvailable, overrides])
+    })
+  }, [cluster, selectedTopic, selectedConsumerGroup, getTimeRange, jmxAvailable, guardMetrics, topics, selectedPartitions])
 
   // 从 VM 即时查询当前 Topic 下各消费组的 Lag（和折线图同源，避免数据不一致）
   const loadConsumerGroupLags = useCallback(async () => {
     if (!cluster || !selectedTopic) return
-    setCgLagLoading(true)
-    try {
-      const now = Math.floor(Date.now() / 1000)
-      const queries: BatchQueryItem[] = [{
-        id: 'cg_lags',
-        query: `sum(kafka_consumergroup_lag_sum{app="kmanager",cluster_id="${cluster.cluster_id}",topic="${selectedTopic}"}) by (consumergroup)`,
-        start: now,
-        end: now,
-        step: '60s',
-        instant: true,
-      }]
-      const res = await metricsAPI.batchQuery(queries)
-      const r = res.data.results['cg_lags']
-      if (r?.status === 'success' && r.data?.result) {
-        const lags: Record<string, number> = {}
-        r.data.result.forEach((item: { metric: Record<string, string>; value?: [number, string]; values?: Array<[number, string]> }) => {
-          const group = item.metric?.consumergroup
-          if (group) {
-            const val = item.value?.[1] ?? (item.values?.[0]?.[1])
-            lags[group] = parseFloat(val || '0')
-          }
-        })
-        setConsumerGroupLags(lags)
+    await guardLags(async () => {
+      setCgLagLoading(true)
+      try {
+        const now = Math.floor(Date.now() / 1000)
+        const queries: BatchQueryItemV2[] = [{
+          id: 'cg_lags',
+          key: 'cg_lags',
+          start: now,
+          end: now,
+          step: '60s',
+          instant: true,
+          args: { topic: selectedTopic },
+        }]
+        const res = await metricsAPI.batchQueryV2(cluster.cluster_id, queries)
+        const r = res.data.results['cg_lags']
+        if (r?.status === 'success' && r.data?.result) {
+          const lags: Record<string, number> = {}
+          r.data.result.forEach((item: { metric: Record<string, string>; value?: [number, string]; values?: Array<[number, string]> }) => {
+            const group = item.metric?.consumergroup
+            if (group) {
+              const val = item.value?.[1] ?? (item.values?.[0]?.[1])
+              lags[group] = parseFloat(val || '0')
+            }
+          })
+          setConsumerGroupLags(lags)
+        }
+      } catch (error) {
+        console.error('Failed to load consumer group lags', error)
+      } finally {
+        setCgLagLoading(false)
       }
-    } catch (error) {
-      console.error('Failed to load consumer group lags', error)
-    } finally {
-      setCgLagLoading(false)
-    }
-  }, [cluster, selectedTopic])
+    })
+  }, [cluster, selectedTopic, guardLags])
+
+  // Task 13.1：自动刷新——激活的 Topic 视图整体重载（列表 + 分区指标 + Lag 聚合）
+  const { lastUpdatedAt } = useAutoRefresh(
+    () => {
+      if (activeTab !== 'topic') return
+      void loadTopics().then(() => {
+        if (selectedTopic) {
+          void loadPartitionMetrics()
+          void loadConsumerGroupLags()
+        }
+      })
+    },
+    { enabled: activeTab === 'topic' && Boolean(cluster) }
+  )
 
   // Load topics on tab activation
   useEffect(() => {
     if (activeTab === 'topic' && cluster) {
       loadTopics().then(() => {
-        // 如果有 initialTopic 参数，加载完成后自动选中
+        // initialTopic 参数：等 topics 状态落地后再选中（数据到达触发，非定时器 hack，spec 6.2）
         if (initialTopic) {
-          // 延迟一下等待 topics 状态更新
-          setTimeout(() => {
-            setSelectedTopic(initialTopic)
-            // 从 ref 获取 initialConsumerGroup，避免被 useEffect 清除
-            if (initialConsumerGroupRef.current) {
-              setSelectedConsumerGroup(initialConsumerGroupRef.current)
-              initialConsumerGroupRef.current = null // 用完清除
-            }
-          }, 100)
+          setSelectedTopic(initialTopic)
+          if (initialConsumerGroupRef.current) {
+            setSelectedConsumerGroup(initialConsumerGroupRef.current)
+            initialConsumerGroupRef.current = null // 用完清除
+          }
         }
       })
     }
@@ -445,6 +482,11 @@ const TopicMonitor: React.FC<TopicMonitorProps> = ({ cluster, timeRange, quickRa
           disabled={!selectedTopic}
           filterOption={(input, option) => (option?.label ?? '').toLowerCase().includes(input.toLowerCase())}
         />
+        {lastUpdatedAt && (
+          <span style={{ fontSize: 12, color: 'var(--text-3)', whiteSpace: 'nowrap' }}>
+            更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')}
+          </span>
+        )}
         <PromqlDebugButton onClick={() => setDebugOpen(true)} overrideCount={Object.keys(overrides).length} />
       </div>
 

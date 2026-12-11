@@ -26,8 +26,13 @@ services:
       - LOG_COMPRESS=true
       - CORS_ORIGINS=http://<your_host>:18080
       - VM_ENABLED=true
+      # VM URL 语义（单机版默认）：VM_WRITE_URL=完整导入路径；VM_QUERY_URL=base URL（client 自动拼 /api/v1/query 与 /api/v1/query_range）
+      # 集群版（vmcluster）改法：VM_WRITE_URL=http://<vminsert>:8480/insert/0/prometheus，VM_QUERY_URL=http://<vmselect>:8481/select/0/prometheus
+      # 可选：VM_QUERY_TIMEOUT（秒，默认 30）、VM_WRITE_RETRY（默认 2）
       - VM_WRITE_URL=http://<your_vm_host>:8428/api/v1/import/prometheus
       - VM_QUERY_URL=http://<your_vm_host>:8428
+      # Kerberos keytab/jaas 落盘根目录（可选，默认 ./kerberos；server 与 collector 应保持一致）
+      - KERBEROS_BASE_DIR=./kerberos
       - SYNC_INTERVAL=30
       - SESSION_IDLE_TIMEOUT=15
       - COLLECTOR_CONCURRENCY=10
@@ -62,8 +67,13 @@ services:
       - LOG_MAX_AGE=30
       - LOG_COMPRESS=true
       - VM_ENABLED=true
+      # VM URL 语义（单机版默认）：VM_WRITE_URL=完整导入路径；VM_QUERY_URL=base URL（client 自动拼 /api/v1/query 与 /api/v1/query_range）
+      # 集群版（vmcluster）改法：VM_WRITE_URL=http://<vminsert>:8480/insert/0/prometheus，VM_QUERY_URL=http://<vmselect>:8481/select/0/prometheus
+      # 可选：VM_QUERY_TIMEOUT（秒，默认 30）、VM_WRITE_RETRY（默认 2）
       - VM_WRITE_URL=http://<your_vm_host>:8428/api/v1/import/prometheus
       - VM_QUERY_URL=http://<your_vm_host>:8428
+      # Kerberos keytab/jaas 落盘根目录（与 app 服务保持一致）
+      - KERBEROS_BASE_DIR=./kerberos
       - COLLECTOR_CONCURRENCY=10
       - COLLECTOR_INTERVAL=30
       - COLLECTOR_ADMIN_TIMEOUT=30

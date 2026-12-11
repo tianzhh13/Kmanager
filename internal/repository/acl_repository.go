@@ -20,6 +20,7 @@ type ACLRepository interface {
 	ListByCluster(ctx context.Context, clusterID int64) ([]*models.ACL, error)
 	FilterByTopic(ctx context.Context, clusterID int64, topicName string, offset, limit int) ([]*models.ACL, int64, error)
 	FilterByPrincipal(ctx context.Context, clusterID int64, principal string, offset, limit int) ([]*models.ACL, int64, error)
+	Filter(ctx context.Context, clusterID int64, resourceType, resourceName, principal string, offset, limit int) ([]*models.ACL, int64, error)
 	DeleteByCluster(ctx context.Context, clusterID int64) error
 }
 
@@ -147,6 +148,37 @@ func (r *aclRepository) FilterByPrincipal(ctx context.Context, clusterID int64, 
 }
 
 // DeleteByCluster 删除集群的所有 ACL
+// Filter 按集群、资源类型、资源名称、Principal 组合过滤，并在数据库层分页计数。
+func (r *aclRepository) Filter(ctx context.Context, clusterID int64, resourceType, resourceName, principal string, offset, limit int) ([]*models.ACL, int64, error) {
+	var acls []*models.ACL
+	var total int64
+
+	query := r.db.WithContext(ctx).Model(&models.ACL{})
+	if clusterID > 0 {
+		query = query.Where("cluster_id = ?", clusterID)
+	}
+	if resourceType != "" {
+		query = query.Where("resource_type = ?", resourceType)
+	}
+	if resourceName != "" {
+		query = query.Where("resource_name = ?", resourceName)
+	}
+	if principal != "" {
+		query = query.Where("principal = ?", principal)
+	}
+
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	err := query.
+		Offset(offset).
+		Limit(limit).
+		Order("created_at DESC").
+		Find(&acls).Error
+	return acls, total, err
+}
+
 func (r *aclRepository) DeleteByCluster(ctx context.Context, clusterID int64) error {
 	return r.db.WithContext(ctx).
 		Where("cluster_id = ?", clusterID).

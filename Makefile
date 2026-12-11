@@ -1,4 +1,4 @@
-.PHONY: help build run test clean install lint build-frontend build-all
+.PHONY: help build build-collector run test clean install lint build-frontend build-all
 
 # 默认目标
 help:
@@ -6,8 +6,9 @@ help:
 	@echo ""
 	@echo "Usage:"
 	@echo "  make build          - 编译后端应用"
+	@echo "  make build-collector - 编译独立指标采集器"
 	@echo "  make build-frontend - 构建前端生产版本"
-	@echo "  make build-all      - 构建前后端（完整构建）"
+	@echo "  make build-all      - 构建前后端和采集器（完整构建）"
 	@echo "  make run            - 运行应用"
 	@echo "  make test           - 运行测试"
 	@echo "  make test-cover     - 运行测试并生成覆盖率报告"
@@ -23,14 +24,19 @@ build:
 	@echo "Building backend application..."
 	go build -o kafka-management-platform cmd/server/main.go
 
+# 编译独立指标采集器
+build-collector:
+	@echo "Building Kafka collector..."
+	go build -o kafka-collector cmd/collector/main.go
+
 # 构建前端生产版本
 build-frontend:
 	@echo "Building frontend for production..."
 	cd frontend && npm run build
 	@echo "Frontend build complete. Output: frontend/dist/"
 
-# 完整构建（前后端）
-build-all: build-frontend build
+# 完整构建（前端、服务端和指标采集器）
+build-all: build-frontend build build-collector
 	@echo "Full build complete!"
 
 # 运行应用
@@ -53,7 +59,7 @@ test-cover:
 # 清理后端构建文件
 clean:
 	@echo "Cleaning backend build files..."
-	rm -f kafka-management-platform
+	rm -f kafka-management-platform kafka-collector
 	rm -f coverage.txt coverage.html
 	go clean
 

@@ -41,6 +41,8 @@ export interface ConsumerGroupInfo {
   member_count: number
   total_lag: number
   topics: TopicLag[]
+  /** 全部分区 offset 拉取成功才为 true（后端 Task 7.3 提供）；false 时 lag 应展示「暂无数据」而非 0 */
+  lag_available?: boolean
 }
 
 // ============================================================
@@ -92,20 +94,28 @@ export interface VMQueryResponse {
 }
 
 // ============================================================
-// 批量查询类型
+// 批量查询 V2 类型（key + args 白名单模式，REQ-B1/B2；spec §6 D5）
+// 旧版裸 query 的 BatchQueryItem / batchQuery 已随页面全量迁移删除（Task 15.1）
 // ============================================================
 
-export interface BatchQueryItem {
-  id: string
-  query: string
-  start: number   // unix timestamp
-  end: number     // unix timestamp
-  step: string
-  instant?: boolean  // true 表示即时查询（查 /api/v1/query），false 为范围查询
+/** V2 失败响应（REQ-A3：逐条可区分失败语义，错误不入缓存） */
+export interface VMErrorResponse {
+  status: 'error'
+  errorType: string
 }
 
-export interface BatchQueryResponse {
-  results: Record<string, VMQueryResponse>
+export interface BatchQueryItemV2 {
+  id: string
+  key: string          // 服务端注册表 metricKey（PromQL 由服务端生成，前端不再拼 query）
+  start: number        // unix timestamp（秒）
+  end: number          // unix timestamp（秒）
+  step: string         // 如 '30s' / '5m' / '1h' / '1d'（服务端白名单 ^\d+(s|m|h|d)$ 且 ≥10s）
+  instant?: boolean    // true 表示即时查询（忽略 start/end）
+  args?: Record<string, string>
+}
+
+export interface BatchQueryResponseV2 {
+  results: Record<string, VMQueryResponse | VMErrorResponse>
 }
 
 // ============================================================
@@ -114,26 +124,35 @@ export interface BatchQueryResponse {
 
 /** 提取即时值（取最后一个数据点） */
 export function extractInstantValue(response: VMQueryResponse | undefined): number | null {
-  if (!response || response.status !== 'success' || response.data.result.length === 0) return null
+  // 2026-12-11 防御性修复：status=success 但缺 data/result 的畸形响应会导致
+  // `undefined.length` 崩溃，异常沿 loadBrokerChartData 上抛被 catch 吞掉，
+  // 整页图表全部保持空——单条畸形序列降级为 null（卡片「暂无数据」），页面其余图表不受影响。
+  // eslint-disable-next-line no-console
+  const detail = response && response.status === 'success' && !response.data?.result
+    ? `malformed VM instant response: ${JSON.stringify(response).slice(0, 300)}`
+    : null
+  if (detail) console.error(detail)
+  if (!response || response.status !== 'success' || !response.data?.result?.length) return null
   const values = response.data.result[0].values
-  if (values.length === 0) return null
+  if (!values?.length) return null
   return parseFloat(values[values.length - 1][1]) || 0
 }
 
 /** 提取范围值（时间序列） */
 export function extractRangeValues(response: VMQueryResponse | undefined): Array<[number, string]> {
-  if (!response || response.status !== 'success' || response.data.result.length === 0) return []
-  return response.data.result[0].values
+  if (!response || response.status !== 'success' || !response.data?.result?.length) return []
+  return response.data.result[0].values || []
 }
+// 注：extractRangeValues 返回的即原始 [unix, string] 对，V2 场景直接复用本函数，无需新版本
 
 /** 提取多 series 值（按 broker_id 分组） */
 export function extractMultiSeries(response: VMQueryResponse | undefined): {
   single: { times: string[]; values: number[] } | null
   brokers: Record<string, { times: string[]; values: number[] }>
 } {
-  if (!response || response.status !== 'success') return { single: null, brokers: {} }
+  if (!response || response.status !== 'success' || !response.data?.result) return { single: null, brokers: {} }
   const results = response.data.result
-  if (results.length === 0) return { single: null, brokers: {} }
+  if (!results.length) return { single: null, brokers: {} }
 
   const brokers: Record<string, { times: string[]; values: number[] }> = {}
   results.forEach(r => {
@@ -156,14 +175,77 @@ export function extractMultiSeries(response: VMQueryResponse | undefined): {
 
 /** 提取错误速率数据（按 request/error 分组） */
 export function extractErrorRate(response: VMQueryResponse | undefined): Record<string, { times: string[]; values: number[] }> {
-  if (!response || response.status !== 'success') return {}
+  if (!response || response.status !== 'success' || !response.data?.result?.length) return {}
   const results = response.data.result
-  if (results.length === 0) return {}
+  if (!results.length) return {}
   const groups: Record<string, { times: string[]; values: number[] }> = {}
   results.forEach(r => {
     const key = `${r.metric.request || 'unknown'}/${r.metric.error || 'unknown'}`
     groups[key] = {
       times: r.values.map(v => dayjs.unix(v[0]).format('HH:mm')),
+      values: r.values.map(v => parseFloat(v[1]) || 0),
+    }
+  })
+  return groups
+}
+
+// ============================================================
+// V2 提取工具（返回原始 unix 时间戳，不做任何格式化）
+// 页面经 utils/timeAxis 的 formatTimeLabel 统一格式化（REQ-D2），
+// 修复 BrokerMonitor ≥24h 视图 'HH:mm' 标签整天重复导致的对不齐问题
+// ============================================================
+
+export interface RawSeries {
+  times: number[]   // 原始 unix 时间戳（秒）
+  values: number[]
+}
+
+/** V2：提取首条/单条序列的原始时间戳与数值；失败响应（status==='error'）或空数据安全返回 null，不抛错 */
+export function extractMultiSeriesRaw(response: VMQueryResponse | VMErrorResponse | undefined): RawSeries | null {
+  if (!response || response.status !== 'success' || !response.data?.result) return null
+  const results = response.data.result
+  if (!results.length) return null
+  // 与 extractMultiSeries.single 语义对应：仅单条序列时返回，多条用 extractMultiSeriesRawByBroker
+  if (results.length !== 1) return null
+  const first = results[0]
+  return {
+    times: first.values.map(v => v[0]),
+    values: first.values.map(v => parseFloat(v[1]) || 0),
+  }
+}
+
+/** V2：按 broker_id 分组提取（结构与 extractMultiSeries 对应，times 为原始 unix 时间戳） */
+export function extractMultiSeriesRawByBroker(response: VMQueryResponse | VMErrorResponse | undefined): {
+  single: RawSeries | null
+  brokers: Record<string, RawSeries>
+} {
+  if (!response || response.status !== 'success' || !response.data?.result) return { single: null, brokers: {} }
+  const results = response.data.result
+  if (!results.length) return { single: null, brokers: {} }
+  const brokers: Record<string, RawSeries> = {}
+  results.forEach(r => {
+    const brokerId = r.metric.broker_id || 'unknown'
+    brokers[brokerId] = {
+      times: r.values.map(v => v[0]),
+      values: r.values.map(v => parseFloat(v[1]) || 0),
+    }
+  })
+  if (results.length === 1) {
+    return { single: brokers[Object.keys(brokers)[0]] || null, brokers }
+  }
+  return { single: null, brokers }
+}
+
+/** V2：按 request/error 分组提取错误速率序列（原始 unix 时间戳）；失败响应安全返回 {} */
+export function extractErrorRateRaw(response: VMQueryResponse | VMErrorResponse | undefined): Record<string, RawSeries> {
+  if (!response || response.status !== 'success' || !response.data?.result) return {}
+  const results = response.data.result
+  if (!results.length) return {}
+  const groups: Record<string, RawSeries> = {}
+  results.forEach(r => {
+    const key = `${r.metric.request || 'unknown'}/${r.metric.error || 'unknown'}`
+    groups[key] = {
+      times: r.values.map(v => v[0]),
       values: r.values.map(v => parseFloat(v[1]) || 0),
     }
   })
@@ -179,6 +261,7 @@ export const metricsAPI = {
   getClusterMetrics: (clusterId: number) =>
     axios.get<ClusterMetricsResponse>(`/metrics/cluster/${clusterId}`),
 
+
   // 获取 Broker 指标（JMX Exporter）
   getBrokerMetrics: (clusterId: number) =>
     axios.get<BrokerMetrics>(`/metrics/broker/${clusterId}`),
@@ -191,11 +274,16 @@ export const metricsAPI = {
   getConsumerGroupInfo: (clusterId: number, groupId: string) =>
     axios.get<ConsumerGroupInfo>(`/metrics/consumer-group/${clusterId}`, { params: { group: groupId } }),
 
-  // 获取历史指标（用于折线图）
-  getMetricsHistory: (clusterId: number, duration: string = '1h') =>
-    axios.get<MetricsHistoryItem[]>(`/metrics/history/${clusterId}`, { params: { duration } }),
-
-  // 批量查询指标（去重 + 缓存，替代多次 /metrics/history）
-  batchQuery: (queries: BatchQueryItem[]) =>
-    axios.post<BatchQueryResponse>('/metrics/batch-query', { queries }),
+  // V2 批量查询：key+args 白名单模式，路由绑定集群 :id（RequireClusterAccess 真正生效，REQ-B2）
+  // 点数超限时先用 utils/timeAxis 的 amplifyStep 放大 step，保证查询与时间轴口径一致
+  batchQueryV2: (clusterId: number, queries: BatchQueryItemV2[]) =>
+    axios.post<BatchQueryResponseV2>(`/metrics/batch-query/${clusterId}`, { queries }),
 }
+
+// ============================================================
+// Broker 总览（Task 5.3：自 BrokerMonitor.tsx 收敛的裸 axios 调用，复用同一 axios 实例）
+// ============================================================
+
+/** 获取 Broker 总览行（broker_id / broker_host / leader_percent / replica_count / is_controller） */
+export const getBrokerOverview = (clusterId: number) =>
+  axios.get(`/metrics/broker-overview/${clusterId}`)

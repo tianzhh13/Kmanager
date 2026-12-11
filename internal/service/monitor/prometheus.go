@@ -12,6 +12,7 @@ import (
 
 	"kafka-management-platform/internal/cache"
 	"kafka-management-platform/internal/logger"
+	"kafka-management-platform/internal/middleware"
 	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/repository"
 	"kafka-management-platform/pkg/encryption"
@@ -113,26 +114,9 @@ func (s *Service) getClusterMetrics(ctx context.Context, clusterID int64, includ
 	var wg sync.WaitGroup
 
 	// 1. 从 JMX Exporter 并行获取 Broker 指标（支持多个 Broker）
-	if includeJMX && cluster.JMXExporterURLs != "" {
-		urls := ParseJMXExporterURLs(cluster.JMXExporterURLs)
-		if len(urls) > 0 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				multiClient := NewMultiJMXClient(urls)
-				brokerMetrics, err := multiClient.GetAggregatedMetrics(ctx)
-				if err != nil {
-					logger.Warn("Failed to get JMX metrics", "cluster_id", clusterID, "error", err)
-					response.JMXExporterAvailable = false
-				} else {
-					response.BrokerMetrics = brokerMetrics
-					response.JMXExporterAvailable = true
-				}
-			}()
-		}
-	}
+	s.startJMXFetch(ctx, &wg, response, cluster, clusterID, includeJMX)
 
-	// 2. 从内置 Kafka Exporter 并行获取消费者组 Lag
+	// 2+3. Kafka Admin 数据源：独立建连（每路一个短生命周期 client，用完即关）
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -146,7 +130,6 @@ func (s *Service) getClusterMetrics(ctx context.Context, clusterID int64, includ
 		}
 	}()
 
-	// 3. 并行获取元数据
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -163,6 +146,77 @@ func (s *Service) getClusterMetrics(ctx context.Context, clusterID int64, includ
 	wg.Wait()
 
 	return response, nil
+}
+
+// getClusterMetricsWithAdmin 基于池化共享 AdminClient 的集群指标（Task 11.1 / design D8）。
+// Kafka 两路复用传入 client，不创建也不关闭；仅 collector 使用（includeJMX=false 路径）。
+func (s *Service) getClusterMetricsWithAdmin(ctx context.Context, clusterID int64, includeJMX bool, adminClient *kafka.AdminClient) (*ClusterMetricsResponse, error) {
+	logger.Debug("Getting cluster metrics (pooled admin)", "cluster_id", clusterID)
+
+	cluster, err := s.clusterRepo.FindByID(ctx, clusterID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get cluster: %w", err)
+	}
+
+	response := &ClusterMetricsResponse{
+		ClusterID: clusterID,
+	}
+
+	var wg sync.WaitGroup
+	s.startJMXFetch(ctx, &wg, response, cluster, clusterID, includeJMX)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		consumerGroups, err := s.kafkaExporter.GetAllConsumerGroupLagsWithAdmin(ctx, adminClient, clusterID)
+		if err != nil {
+			logger.Warn("Failed to get consumer group lags", "cluster_id", clusterID, "error", err)
+			response.KafkaExporterAvailable = false
+		} else {
+			response.ConsumerGroups = consumerGroups
+			response.KafkaExporterAvailable = true
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		metadata, err := s.kafkaExporter.GetClusterMetadataWithAdmin(ctx, adminClient)
+		if err != nil {
+			logger.Warn("Failed to get cluster metadata", "cluster_id", clusterID, "error", err)
+		} else {
+			response.Brokers = metadata.Brokers
+			response.BrokerCount = len(metadata.Brokers)
+			response.TopicCount = metadata.TopicCount
+		}
+	}()
+
+	wg.Wait()
+	return response, nil
+}
+
+// startJMXFetch 按配置并行拉取 JMX Exporter 聚合指标（结果写入 response）
+func (s *Service) startJMXFetch(ctx context.Context, wg *sync.WaitGroup, response *ClusterMetricsResponse, cluster *models.Cluster, clusterID int64, includeJMX bool) {
+	if !includeJMX || cluster.JMXExporterURLs == "" {
+		return
+	}
+	urls := ParseJMXExporterURLs(cluster.JMXExporterURLs)
+	if len(urls) == 0 {
+		return
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		multiClient := NewMultiJMXClient(urls)
+		brokerMetrics, err := multiClient.GetAggregatedMetrics(ctx)
+		if err != nil {
+			logger.Warn("Failed to get JMX metrics", "cluster_id", clusterID, "error", err)
+			response.JMXExporterAvailable = false
+		} else {
+			response.BrokerMetrics = brokerMetrics
+			response.JMXExporterAvailable = true
+		}
+	}()
 }
 
 // GetConsumerGroupLags 获取消费者组 Lag（内置 Kafka Exporter）
@@ -204,6 +258,55 @@ func (s *Service) GetTopicPartitionStartOffsets(ctx context.Context, clusterID i
 // GetClusterMetadata 获取集群元数据（Broker 列表、Controller、Topic 数量）
 func (s *Service) GetClusterMetadata(ctx context.Context, clusterID int64) (*ClusterMetadataInfo, error) {
 	return s.kafkaExporter.GetClusterMetadata(ctx, clusterID)
+}
+
+// ── collector 池化 AdminClient 入口（Task 11.1 / design D8）──────────────────
+// WithAdmin 变体不创建也不关闭 client：client 生命周期归 collector 的 adminPool 所有，
+// 单轮采集共享一个连接，消除每调用一次建一个 AdminClient 的连接风暴。
+
+// CreateAdminClientForCluster 为指定集群创建独立 AdminClient（调用方负责 Close）
+func (s *Service) CreateAdminClientForCluster(ctx context.Context, clusterID int64) (*kafka.AdminClient, error) {
+	return s.kafkaExporter.CreateAdminClientForCluster(ctx, clusterID)
+}
+
+// GetClusterKafkaMetricsWithAdmin 基于池化 AdminClient 获取 Kafka Admin 指标（不等待 JMX）
+func (s *Service) GetClusterKafkaMetricsWithAdmin(ctx context.Context, clusterID int64, adminClient *kafka.AdminClient) (*ClusterMetricsResponse, error) {
+	return s.getClusterMetricsWithAdmin(ctx, clusterID, false, adminClient)
+}
+
+// GetAllConsumerGroupLagsWithAdmin 基于池化 AdminClient 获取所有消费者组 Lag
+func (s *Service) GetAllConsumerGroupLagsWithAdmin(ctx context.Context, clusterID int64, adminClient *kafka.AdminClient) ([]*ConsumerGroupInfo, error) {
+	return s.kafkaExporter.GetAllConsumerGroupLagsWithAdmin(ctx, adminClient, clusterID)
+}
+
+// GetClusterMetadataWithAdmin 基于池化 AdminClient 获取集群元数据
+func (s *Service) GetClusterMetadataWithAdmin(ctx context.Context, adminClient *kafka.AdminClient) (*ClusterMetadataInfo, error) {
+	return s.kafkaExporter.GetClusterMetadataWithAdmin(ctx, adminClient)
+}
+
+// GetTopicPartitionCountWithAdmin 基于池化 AdminClient 获取 Topic 分区数
+func (s *Service) GetTopicPartitionCountWithAdmin(ctx context.Context, adminClient *kafka.AdminClient) (map[string]int32, error) {
+	return s.kafkaExporter.GetTopicPartitionCountWithAdmin(ctx, adminClient)
+}
+
+// GetTopicPartitionDetailsWithAdmin 基于池化 AdminClient 获取 Topic 分区详情
+func (s *Service) GetTopicPartitionDetailsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient) ([]TopicPartitionInfo, error) {
+	return s.kafkaExporter.GetTopicPartitionDetailsWithAdmin(ctx, adminClient)
+}
+
+// GetTopicPartitionOffsetsWithAdmin 基于池化 AdminClient 获取 LogEndOffset
+func (s *Service) GetTopicPartitionOffsetsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
+	return s.kafkaExporter.GetTopicPartitionOffsetsWithAdmin(ctx, adminClient, topicPartitions)
+}
+
+// GetTopicPartitionStartOffsetsWithAdmin 基于池化 AdminClient 获取 LogStartOffset
+func (s *Service) GetTopicPartitionStartOffsetsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
+	return s.kafkaExporter.GetTopicPartitionStartOffsetsWithAdmin(ctx, adminClient, topicPartitions)
+}
+
+// GetConsumerGroupDescriptionsWithAdmin 基于池化 AdminClient 批量获取消费组描述
+func (s *Service) GetConsumerGroupDescriptionsWithAdmin(ctx context.Context, adminClient *kafka.AdminClient, groupIDs []string) (map[string]*ConsumerGroupDescription, error) {
+	return s.kafkaExporter.GetConsumerGroupDescriptionsWithAdmin(ctx, adminClient, groupIDs)
 }
 
 // GetBrokerMetrics 从 JMX Exporter 获取 Broker 指标（集群聚合）
@@ -267,14 +370,29 @@ func (s *Service) QueryMetricsInstant(ctx context.Context, query string) ([]byte
 // HTTP Handlers
 // ============================================================
 
-// Handler HTTP 处理器
-type Handler struct {
-	svc *Service
+// TopicPermissionChecker topic 级权限校验的最小接口（消费方接口，REQ-B5）。
+// 由 *auth.PermissionService 满足：其 CheckTopicPermission 实现「管理员放行（超管全放行、
+// 集群管理员按集群授权放行）、普通用户需 user_topic_permission 授权」，
+// 与 message_service.go QueryMessages 的 topic 权限语义完全同源，此处直接复用。
+type TopicPermissionChecker interface {
+	CheckTopicPermission(ctx context.Context, userID, clusterID int64, topicName string) (bool, error)
 }
 
-// NewHandler 创建监控处理器
-func NewHandler(svc *Service) *Handler {
-	return &Handler{svc: svc}
+// Handler HTTP 处理器
+type Handler struct {
+	svc       *Service
+	topicPerm TopicPermissionChecker // 可选；nil 时 topic 查询一律拒绝（fail-closed）
+}
+
+// NewHandler 创建监控处理器。
+// permissionSvc 为可变参数注入（保持 monitor.NewHandler(svc) 旧调用点编译兼容）；
+// 路由装配传入 *auth.PermissionService 后启用 batch-query 的 topic 级权限校验（REQ-B5）。
+func NewHandler(svc *Service, permissionSvc ...TopicPermissionChecker) *Handler {
+	h := &Handler{svc: svc}
+	if len(permissionSvc) > 0 {
+		h.topicPerm = permissionSvc[0]
+	}
+	return h
 }
 
 // GetClusterMetrics 处理获取集群指标请求
@@ -354,67 +472,6 @@ func (h *Handler) GetBrokerMetrics(c *gin.Context) {
 	}
 
 	c.JSON(200, metrics)
-}
-
-// GetMetricsHistory 处理获取历史指标请求（代理 VictoriaMetrics 查询）
-func (h *Handler) GetMetricsHistory(c *gin.Context) {
-	// 获取查询参数
-	query := c.Query("query")
-	if query == "" {
-		c.JSON(400, gin.H{"error": "query parameter is required"})
-		return
-	}
-
-	var start, end time.Time
-	var step string
-
-	// 优先使用 start/end 参数
-	startStr := c.Query("start")
-	endStr := c.Query("end")
-
-	if startStr != "" && endStr != "" {
-		// 使用精确的 start/end 时间戳
-		startUnix, err1 := strconv.ParseInt(startStr, 10, 64)
-		endUnix, err2 := strconv.ParseInt(endStr, 10, 64)
-		if err1 != nil || err2 != nil {
-			c.JSON(400, gin.H{"error": "invalid start/end timestamp"})
-			return
-		}
-		start = time.Unix(startUnix, 0)
-		end = time.Unix(endUnix, 0)
-	} else {
-		// 兼容旧的 duration 参数
-		durationStr := c.DefaultQuery("duration", "1h")
-		var duration time.Duration
-		switch durationStr {
-		case "6h", "6hour":
-			duration = 6 * time.Hour
-		case "24h", "1d", "1day":
-			duration = 24 * time.Hour
-		case "7d", "7day", "1w":
-			duration = 7 * 24 * time.Hour
-		default:
-			var err error
-			duration, err = time.ParseDuration(durationStr)
-			if err != nil {
-				duration = time.Hour
-			}
-		}
-		end = time.Now()
-		start = end.Add(-duration)
-	}
-
-	// 步长参数
-	step = c.DefaultQuery("step", "30s")
-
-	// 查询 VictoriaMetrics
-	result, err := h.svc.QueryMetricsRange(c.Request.Context(), query, start, end, step)
-	if err != nil {
-		c.JSON(500, gin.H{"error": err.Error()})
-		return
-	}
-
-	c.Data(200, "application/json", result)
 }
 
 // BrokerOverviewItem Broker 总览信息
@@ -605,30 +662,47 @@ func parseInt64Param(param string) (int64, error) {
 // Batch Query（批量查询 + 内存缓存）
 // ============================================================
 
-// batchQueryItem 单个查询请求
-type batchQueryItem struct {
-	ID      string `json:"id"`
-	Query   string `json:"query"`
-	Start   int64  `json:"start"`
-	End     int64  `json:"end"`
-	Step    string `json:"step"`
-	Instant bool   `json:"instant"`
+// batchQueryItemV2 单个查询请求（白名单 key + 结构化参数，禁止裸 PromQL，REQ-B1）
+type batchQueryItemV2 struct {
+	ID      string            `json:"id"`
+	Key     string            `json:"key"`
+	Start   int64             `json:"start"`
+	End     int64             `json:"end"`
+	Step    string            `json:"step"`
+	Instant bool              `json:"instant"`
+	Args    map[string]string `json:"args"`
 }
 
-// batchQueryRequest 批量查询请求
-type batchQueryRequest struct {
-	Queries []batchQueryItem `json:"queries"`
+// batchQueryRequestV2 批量查询请求
+type batchQueryRequestV2 struct {
+	Queries []batchQueryItemV2 `json:"queries"`
 }
 
-// dedupedQuery 去重后的查询
-type dedupedQuery struct {
-	Key         string
-	Query       string
-	Start       time.Time
-	End         time.Time
-	Step        string
-	IsInstant   bool
-	OriginalIDs []string
+// batch-query 资源上限（REQ-B3）
+const (
+	// maxBatchQueries 单次批量查询条数上限
+	// 2026-12-11：50 → 64。BrokerMonitor 实际发送 53 条（43 范围 + 10 即时卡），
+	// 50 上限会把整批请求 400，页面所有图表空（仅 Broker 总览独立调用不受影响）。
+	maxBatchQueries = 64
+	// maxBatchQueryPoints 单条 range 查询点数上限：(end-start)/step ≤ 2000
+	maxBatchQueryPoints = 2000
+	// maxVMQueryConcurrency 服务端对 VM 的并发查询上限
+	maxVMQueryConcurrency = 4
+	// maxBatchQueryRange 单条查询时间范围上限（35 天，覆盖前端 30d 视图）
+	maxBatchQueryRange = 35 * 24 * time.Hour
+)
+
+// batchQueryError 单条查询失败响应（部分成功模型，REQ-A3：错误不进缓存）
+type batchQueryError struct {
+	Status    string `json:"status"`
+	ErrorType string `json:"errorType"`
+	// Detail 失败细节（upstream=VM 原始错误；bad_request=失败原因），前端可展示
+	Detail string `json:"detail,omitempty"`
+}
+
+// vmStatusEnvelope 解析 VM 响应顶层 status（仅 success 入缓存）
+type vmStatusEnvelope struct {
+	Status string `json:"status"`
 }
 
 // metricsCache 全局 VM 查询缓存（30 秒 TTL）
@@ -641,92 +715,249 @@ func init() {
 	}
 }
 
-// BatchQueryMetrics 批量查询指标（去重 + 缓存 + 并发查 VM）
-// 将前端 N 个独立请求合并为 1 个 POST，后端去重后只查 VM 一次，结果缓存 30 秒
+// BatchQueryMetrics 批量查询指标 v2（design §3 D2）。
+// 请求体仅含白名单 key + 结构化参数，PromQL 由服务端注册表生成（REQ-B1）；
+// 路由 :id 即集群 id，RequireClusterAccess 据此真正生效（REQ-B2）；
+// 校验失败的查询单条返回 bad_request，未授权 topic 返回 forbidden（部分成功模型，REQ-B5）；
+// 仅 status=success 的结果写入缓存，上游失败不缓存（REQ-A3）；对 VM 的并发查询有界（REQ-B3）。
 func (h *Handler) BatchQueryMetrics(c *gin.Context) {
-	var req batchQueryRequest
+	clusterID, err := parseInt64Param(c.Param("id"))
+	if err != nil {
+		c.JSON(400, gin.H{"error": "invalid cluster id"})
+		return
+	}
+
+	var req batchQueryRequestV2
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(400, gin.H{"error": "invalid request body"})
 		return
 	}
-
 	if len(req.Queries) == 0 {
 		c.JSON(400, gin.H{"error": "queries is empty"})
 		return
 	}
-
-	// 1. 去重：相同 query+start+end+step+instant 只查一次
-	uniqueMap := make(map[string]int)
-	deduped := make([]dedupedQuery, 0, len(req.Queries))
-	for _, q := range req.Queries {
-		instantPrefix := "0"
-		if q.Instant {
-			instantPrefix = "1"
-		}
-		key := fmt.Sprintf("%s|%s|%d|%d|%s", instantPrefix, q.Query, q.Start, q.End, q.Step)
-		if idx, ok := uniqueMap[key]; ok {
-			deduped[idx].OriginalIDs = append(deduped[idx].OriginalIDs, q.ID)
-		} else {
-			uniqueMap[key] = len(deduped)
-			deduped = append(deduped, dedupedQuery{
-				Key:         key,
-				Query:       q.Query,
-				Start:       time.Unix(q.Start, 0),
-				End:         time.Unix(q.End, 0),
-				Step:        q.Step,
-				IsInstant:   q.Instant,
-				OriginalIDs: []string{q.ID},
-			})
-		}
+	if len(req.Queries) > maxBatchQueries {
+		c.JSON(400, gin.H{"error": fmt.Sprintf("too many queries: %d (max %d)", len(req.Queries), maxBatchQueries)})
+		return
 	}
 
-	// 2. 并发查询（缓存 + VM）
+	// 结果 id 是 map 键：空/重复 id 属客户端契约错误，整体 400
+	seenIDs := make(map[string]struct{}, len(req.Queries))
+	for _, item := range req.Queries {
+		if item.ID == "" {
+			c.JSON(400, gin.H{"error": "query id is required"})
+			return
+		}
+		if _, dup := seenIDs[item.ID]; dup {
+			c.JSON(400, gin.H{"error": "duplicate query id: " + item.ID})
+			return
+		}
+		seenIDs[item.ID] = struct{}{}
+	}
+
+	userID := middleware.GetUserID(c)
 	ctx := c.Request.Context()
-	results := make(map[string]json.RawMessage, len(req.Queries))
+	results := make(map[string]interface{}, len(req.Queries))
+	failedCount := 0
+
+	// ---- 阶段 1：逐条校验 + 渲染 + topic 权限（单条失败不影响其余条）----
+	type pendingQuery struct {
+		promql   string
+		start    time.Time
+		end      time.Time
+		step     string
+		instant  bool
+		cacheKey string
+		ids      []string
+	}
+	pending := make([]*pendingQuery, 0, len(req.Queries))
+	pendingByKey := make(map[string]*pendingQuery, len(req.Queries))
+
+	for i := range req.Queries {
+		item := &req.Queries[i]
+		var renderedPromql string
+		fail := func(errorType string, detail ...string) {
+			if d := detail[0]; renderedPromql == "" && d != "" {
+				renderedPromql = d
+			}
+			results[item.ID] = batchQueryError{Status: "error", ErrorType: errorType, Detail: detail[0]}
+			failedCount++
+			logger.Warn("batch query item failed",
+				"component", "monitor",
+				"cluster_id", clusterID,
+				"id", item.ID,
+				"key", item.Key,
+				"promql", renderedPromql,
+				"error_type", errorType,
+				"detail", detail[0])
+		}
+
+		def, ok := Registry[item.Key]
+		if !ok {
+			logger.Warn("batch query: unregistered metric key", "key", item.Key)
+			fail("bad_request")
+			continue
+		}
+
+		// 集群以路由 :id 为准，覆盖客户端同名注入；其余参数原样传递
+		args := make(map[string]string, len(item.Args)+1)
+		for k, v := range item.Args {
+			args[k] = v
+		}
+		args["cluster"] = strconv.FormatInt(clusterID, 10)
+
+		promql, berr := BuildQuery(item.Key, args)
+		if berr != nil {
+			logger.Warn("batch query: build failed", "key", item.Key, "error", berr)
+			fail("bad_request", item.Key)
+			continue
+		}
+		renderedPromql = promql
+
+		start, end, step := time.Unix(item.Start, 0), time.Unix(item.End, 0), item.Step
+		if !item.Instant {
+			if item.End <= item.Start || end.Sub(start) > maxBatchQueryRange {
+				fail("bad_request")
+				continue
+			}
+			stepSec, serr := StepSeconds(step)
+			if serr != nil {
+				fail("bad_request")
+				continue
+			}
+			points := (end.Unix() - start.Unix() + stepSec - 1) / stepSec
+			if points > maxBatchQueryPoints {
+				fail("bad_request")
+				continue
+			}
+		} else {
+			// 即时查询忽略 start/end/step
+			start, end, step = time.Time{}, time.Time{}, ""
+		}
+
+		// topic 级权限（REQ-B5，fail-closed）：仅注册表声明 topic 参数的 key 需要
+		if _, needsTopic := def.Args["topic"]; needsTopic {
+			topic := args["topic"]
+			allowed := false
+			if h.topicPerm != nil && topic != "" {
+				allowed, err = h.topicPerm.CheckTopicPermission(ctx, userID, clusterID, topic)
+				if err != nil {
+					// 校验出错视为拒绝（fail-closed）
+					logger.Warn("batch query: topic permission check failed", "topic", topic, "error", err)
+					allowed = false
+				}
+			}
+			if !allowed {
+				fail("forbidden")
+				continue
+			}
+		}
+
+		// 去重键 = 渲染后 promql + 生效窗口（args 不同 → promql 不同，天然去重；
+		// 即时查询忽略窗口，统一以零值参与键，避免同查询因假窗口不同而重复执行）
+		cacheKey := fmt.Sprintf("v2:%t|%s|%d|%d|%s", item.Instant, promql, start.Unix(), end.Unix(), step)
+		if p, ok := pendingByKey[cacheKey]; ok {
+			p.ids = append(p.ids, item.ID)
+			continue
+		}
+		p := &pendingQuery{
+			promql:   promql,
+			start:    start,
+			end:      end,
+			step:     step,
+			instant:  item.Instant,
+			cacheKey: cacheKey,
+			ids:      []string{item.ID},
+		}
+		pendingByKey[cacheKey] = p
+		pending = append(pending, p)
+	}
+
+	// ---- 并发执行：缓存命中优先；VM 查询受信号量约束（≤4）----
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxVMQueryConcurrency)
 
-	for i := range deduped {
-		dq := &deduped[i]
+	for _, p := range pending {
 		wg.Add(1)
-		go func() {
+		go func(p *pendingQuery) {
 			defer wg.Done()
 
-			// 检查缓存
-			if cached, err := metricsCache.Get(ctx, dq.Key); err == nil && cached != nil {
-				mu.Lock()
+			// 缓存命中（仅 success 结果曾入缓存）
+			if cached, err := metricsCache.Get(ctx, p.cacheKey); err == nil && cached != nil {
 				if data, ok := cached.([]byte); ok {
-					for _, id := range dq.OriginalIDs {
+					mu.Lock()
+					for _, id := range p.ids {
 						results[id] = json.RawMessage(data)
 					}
+					mu.Unlock()
+				}
+				return
+			}
+
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			// 等待信号量期间同 key 可能已被其他请求填入缓存（双检）
+			if cached, gerr := metricsCache.Get(ctx, p.cacheKey); gerr == nil && cached != nil {
+				if data, ok := cached.([]byte); ok {
+					mu.Lock()
+					for _, id := range p.ids {
+						results[id] = json.RawMessage(data)
+					}
+					mu.Unlock()
+				}
+				return
+			}
+
+			var result []byte
+			var qErr error
+			if p.instant {
+				result, qErr = h.svc.QueryMetricsInstant(ctx, p.promql)
+			} else {
+				result, qErr = h.svc.QueryMetricsRange(ctx, p.promql, p.start, p.end, p.step)
+			}
+			if qErr != nil {
+				logger.Warn("batch query: upstream failed", "promql", p.promql, "error", qErr)
+				mu.Lock()
+				for _, id := range p.ids {
+					results[id] = batchQueryError{Status: "error", ErrorType: "upstream", Detail: qErr.Error()}
+					failedCount++
 				}
 				mu.Unlock()
 				return
 			}
 
-			// 查询 VM
-			var result []byte
-			var qErr error
-			if dq.IsInstant {
-				result, qErr = h.svc.QueryMetricsInstant(ctx, dq.Query)
-			} else {
-				result, qErr = h.svc.QueryMetricsRange(ctx, dq.Query, dq.Start, dq.End, dq.Step)
+			// 仅 success 入缓存（REQ-A3：错误结果不缓存，避免一次抖动固化 30s）
+			var env vmStatusEnvelope
+			if uerr := json.Unmarshal(result, &env); uerr != nil || env.Status != "success" {
+				logger.Warn("batch query: upstream returned non-success envelope", "promql", p.promql)
+				mu.Lock()
+				for _, id := range p.ids {
+					results[id] = batchQueryError{Status: "error", ErrorType: "upstream", Detail: "vm returned non-success status"}
+					failedCount++
+				}
+				mu.Unlock()
+				return
 			}
-			if qErr != nil {
-				result = []byte(`{"status":"error","data":{"result":[]}}`)
-			}
-
-			// 写入缓存
-			_ = metricsCache.Set(ctx, dq.Key, result, 0)
+			_ = metricsCache.Set(ctx, p.cacheKey, result, 0)
 
 			mu.Lock()
-			for _, id := range dq.OriginalIDs {
+			for _, id := range p.ids {
 				results[id] = json.RawMessage(result)
 			}
 			mu.Unlock()
-		}()
+		}(p)
 	}
 	wg.Wait()
+
+	if failedCount > 0 {
+		logger.Warn("BatchQueryMetrics partial failure",
+			"component", "monitor",
+			"cluster_id", clusterID,
+			"total", len(req.Queries),
+			"failed", failedCount)
+	}
 
 	c.JSON(200, gin.H{"results": results})
 }
@@ -1044,69 +1275,6 @@ func (s *Service) GetAdminClientBrokerCounts(ctx context.Context, clusterIDs []i
 	}
 
 	return result
-}
-
-// GetAdminClientPartitionCounts 通过 AdminClient 直接查询各集群的分区总数
-// 不依赖 VM，当 VM 不可达时作为兜底数据源
-func (s *Service) GetAdminClientPartitionCounts(ctx context.Context, clusterIDs []int64) int {
-	total := 0
-	ch := make(chan int, len(clusterIDs))
-
-	for _, id := range clusterIDs {
-		go func(clusterID int64) {
-			cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			partitionCount, err := s.GetTopicPartitionCount(cctx, clusterID)
-			if err != nil {
-				ch <- 0
-				return
-			}
-			count := 0
-			for _, pc := range partitionCount {
-				count += int(pc)
-			}
-			ch <- count
-		}(id)
-	}
-
-	for i := 0; i < len(clusterIDs); i++ {
-		total += <-ch
-	}
-	return total
-}
-
-// GetAdminClientConsumerGroupStats 通过 AdminClient 直接查询消费者组统计
-// 不依赖 VM，当 VM 不可达时作为兜底数据源
-func (s *Service) GetAdminClientConsumerGroupStats(ctx context.Context, clusterIDs []int64) (totalGroups int, totalLag int64) {
-	type cgResult struct {
-		groups int
-		lag    int64
-	}
-	ch := make(chan cgResult, len(clusterIDs))
-
-	for _, id := range clusterIDs {
-		go func(clusterID int64) {
-			cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-			defer cancel()
-			groups, err := s.GetConsumerGroupLags(cctx, clusterID)
-			if err != nil {
-				ch <- cgResult{}
-				return
-			}
-			var lag int64
-			for _, g := range groups {
-				lag += g.TotalLag
-			}
-			ch <- cgResult{groups: len(groups), lag: lag}
-		}(id)
-	}
-
-	for i := 0; i < len(clusterIDs); i++ {
-		r := <-ch
-		totalGroups += r.groups
-		totalLag += r.lag
-	}
-	return
 }
 
 // GetBrokerCountByCluster 批量获取集群 broker 数量

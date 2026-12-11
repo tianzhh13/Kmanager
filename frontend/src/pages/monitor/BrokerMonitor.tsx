@@ -3,7 +3,6 @@ import { Select, Spin, Alert } from 'antd'
 import EChartsReact from 'echarts-for-react/lib/core'
 import echarts from '../../utils/echarts'
 import dayjs, { Dayjs } from 'dayjs'
-import axios from '../../services/api'
 import DashboardGrid from '../../components/DashboardGrid'
 import { usePromqlOverrides, useDefaultPromqls, PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
 import {
@@ -13,7 +12,11 @@ import {
   formatBytesForChart,
 } from '../../utils/chartOptions'
 import type { MultiLineSeries } from '../../utils/chartOptions'
-import { metricsAPI, BatchQueryItem, extractInstantValue, extractMultiSeries, extractErrorRate } from '../../services/metrics'
+import { metricsAPI, extractInstantValue, extractMultiSeriesRawByBroker, extractErrorRateRaw, getBrokerOverview } from '../../services/metrics'
+import type { BatchQueryItemV2, RawSeries, VMQueryResponse } from '../../services/metrics'
+import { buildTimeAxis, formatTimeLabel, amplifyStep, nearestIndexInSorted } from '../../utils/timeAxis'
+import { useAsyncLoad } from '../../hooks/useAsyncLoad'
+import { useAutoRefresh } from '../../hooks/useAutoRefresh'
 import { StatCard, SectionTitle, LabelTag } from '../../components/bento'
 
 interface ClusterOption {
@@ -34,6 +37,27 @@ interface BrokerMonitorProps {
 
 type BrokerRecord = Record<string, { times: string[]; values: number[] }>
 
+// V2 原始序列 → 页面消费的 {times: 'HH:mm'格式化串, values} 结构。
+// 对齐公共时间轴（unix 秒刻度 → formatTimeLabel），缺失点由各图自行稀疏处理；
+// durationHours ≥24h 时标签带日期，消除 ≥24h 视图整批图全 0 的问题（REQ-D2）。
+function rawSeriesToChart(series: RawSeries | null, axisUnix: number[], fullTimes: string[]): { times: string[]; values: number[] } | null {
+  if (!series || series.times.length === 0) return null
+  // 2026-12-11：改为半步长容差最近点吸附——VM query_range 时间戳按 step 网格对齐
+  // （相位可能早于 start），与公共轴 start 锚定整体错位时精确相等匹配全落空（图表空）。
+  const spacing = axisUnix.length > 1 ? axisUnix[1] - axisUnix[0] : 0
+  const times: string[] = []
+  const values: number[] = []
+  series.times.forEach((t, i) => {
+    const idx = nearestIndexInSorted(axisUnix, t, spacing / 2)
+    if (idx >= 0) {
+      times.push(fullTimes[idx])
+      values.push(series.values[i])
+    }
+  })
+  if (times.length === 0) return null
+  return { times, values }
+}
+
 function aggregateBrokerSeries(data: BrokerRecord): { times: string[]; values: number[] } {
   const entries = Object.entries(data).filter(([, d]) => d && d.times && d.times.length > 0)
   if (entries.length === 0) return { times: [], values: [] }
@@ -53,7 +77,10 @@ function aggregateBrokerSeries(data: BrokerRecord): { times: string[]; values: n
 }
 
 function getBrokerOrAggregate(
-  data: any,
+  data: {
+    single: { times: string[]; values: number[] } | null
+    brokers: BrokerRecord
+  } | null,
   selectedBroker: string,
 ): { times: string[]; values: number[] } {
   if (!data) return { times: [], values: [] }
@@ -99,28 +126,28 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
   const [brokerNetworkIdleData, setBrokerNetworkIdleData] = useState<any>({})
   const [brokerDiskReadData, setBrokerDiskReadData] = useState<any>({})
   const [brokerDiskWriteData, setBrokerDiskWriteData] = useState<any>({})
-  const [brokerIsrUpdatesFailed, setBrokerIsrUpdatesFailed] = useState<number>(0)
+  const [brokerIsrUpdatesFailed, setBrokerIsrUpdatesFailed] = useState<number | null>(null)
   const [brokerControllerEventQueueData, setBrokerControllerEventQueueData] = useState<any>({})
-  const [brokerUncleanLeaderElections, setBrokerUncleanLeaderElections] = useState<number>(0)
+  const [brokerUncleanLeaderElections, setBrokerUncleanLeaderElections] = useState<number | null>(null)
   const [brokerDelayedOperationsData, setBrokerDelayedOperationsData] = useState<any>({})
   const [brokerPurgatorySizeData, setBrokerPurgatorySizeData] = useState<any>({})
-  const [brokerDelayedFetchExpires, setBrokerDelayedFetchExpires] = useState<number>(0)
+  const [brokerDelayedFetchExpires, setBrokerDelayedFetchExpires] = useState<number | null>(null)
   const [brokerMinFetchRateData, setBrokerMinFetchRateData] = useState<any>({})
-  const [brokerFailedPartitionsCount, setBrokerFailedPartitionsCount] = useState<number>(0)
-  const [brokerDeadThreadCount, setBrokerDeadThreadCount] = useState<number>(0)
+  const [brokerFailedPartitionsCount, setBrokerFailedPartitionsCount] = useState<number | null>(null)
+  const [brokerDeadThreadCount, setBrokerDeadThreadCount] = useState<number | null>(null)
   const [brokerLogFlushTimeData, setBrokerLogFlushTimeData] = useState<any>({})
   const [brokerProcessCpuData, setBrokerProcessCpuData] = useState<any>({})
   const [brokerProcessResidentMemoryData, setBrokerProcessResidentMemoryData] = useState<any>({})
   const [brokerProcessVirtualMemoryData, setBrokerProcessVirtualMemoryData] = useState<any>({})
-  const [brokerProcessStartTime, setBrokerProcessStartTime] = useState<number>(0)
-  const [brokerProcessMaxFds, setBrokerProcessMaxFds] = useState<number>(0)
+  const [brokerProcessStartTime, setBrokerProcessStartTime] = useState<number | null>(null)
+  const [brokerProcessMaxFds, setBrokerProcessMaxFds] = useState<number | null>(null)
   const [brokerProcessOpenFdsData, setBrokerProcessOpenFdsData] = useState<any>({})
   const [brokerLogCleanerMaxDirtyData, setBrokerLogCleanerMaxDirtyData] = useState<any>({})
   const [brokerLogCleanerTimeSinceLastRunData, setBrokerLogCleanerTimeSinceLastRunData] = useState<any>({})
   const [brokerLogCleanerUncleanableBytesData, setBrokerLogCleanerUncleanableBytesData] = useState<any>({})
-  const [brokerLogCleanerUncleanablePartitions, setBrokerLogCleanerUncleanablePartitions] = useState<number>(0)
+  const [brokerLogCleanerUncleanablePartitions, setBrokerLogCleanerUncleanablePartitions] = useState<number | null>(null)
   const [brokerLogCleanerRecopyData, setBrokerLogCleanerRecopyData] = useState<any>({})
-  const [brokerLogCleanerDeadThreads, setBrokerLogCleanerDeadThreads] = useState<number>(0)
+  const [brokerLogCleanerDeadThreads, setBrokerLogCleanerDeadThreads] = useState<number | null>(null)
   const [brokerLogCleanerMaxBufferData, setBrokerLogCleanerMaxBufferData] = useState<any>({})
   const [brokerLogCleanerMaxCleanTimeData, setBrokerLogCleanerMaxCleanTimeData] = useState<any>({})
   const [brokerLogCleanerMaxCompactionDelayData, setBrokerLogCleanerMaxCompactionDelayData] = useState<any>({})
@@ -128,11 +155,11 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
   const [brokerJvmGcCountData, setBrokerJvmGcCountData] = useState<any>({})
   const [brokerJvmMemoryPoolData, setBrokerJvmMemoryPoolData] = useState<any>({})
   const [brokerJvmThreadsData, setBrokerJvmThreadsData] = useState<any>({})
-  const [brokerJvmDeadlockedThreads, setBrokerJvmDeadlockedThreads] = useState<number>(0)
+  const [brokerJvmDeadlockedThreads, setBrokerJvmDeadlockedThreads] = useState<number | null>(null)
   const [brokerJvmBufferPoolData, setBrokerJvmBufferPoolData] = useState<any>({})
   const [debugOpen, setDebugOpen] = useState(false)
   const { overrides, getQ, setOverride, resetOverride, resetAll } = usePromqlOverrides('broker_monitor')
-  const { q, defaultPromqls } = useDefaultPromqls(getQ)
+  const { defaultPromqls } = useDefaultPromqls(getQ)
 
   const queryLabels: Record<string, string> = {
     pro: '生产请求延迟 P99',
@@ -225,7 +252,8 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
     if (!cluster) return
     setBrokerOverviewLoading(true)
     try {
-      const res = await axios.get(`/metrics/broker-overview/${cluster.cluster_id}`)
+      // Task 5.3：裸 axios 收敛进 services 层（复用统一 axios 实例与拦截器）
+      const res = await getBrokerOverview(cluster.cluster_id)
       const data = res.data?.data || []
       setBrokerOverviewData(data)
       setBrokerList(data.map((b: any) => ({ id: String(b.broker_id), host: b.broker_host })))
@@ -241,79 +269,116 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
     setBrokerChartLoading(true)
     try {
       const { start, end, step } = getTimeRange()
-      const clusterId = cluster.cluster_id
-      const brokerFilter = selectedBroker === 'all' ? '' : `,broker_id="${selectedBroker}"`
-      const instantStart = dayjs().subtract(1, 'minute')
-      const instantEnd = dayjs()
+      const startUnix = start.unix()
+      const endUnix = end.unix()
+      const instantStart = dayjs().subtract(1, 'minute').unix()
+      const instantEnd = dayjs().unix()
+      // 点数超限时放大 step（服务端 range 点数上限 2000），查询与时间轴口径一致
+      const queryStep = amplifyStep(startUnix, endUnix, step)
+      const durationHours = (endUnix - startUnix) / 3600
 
-      const rangeQuery = (id: string, query: string): BatchQueryItem => ({
-        id, query, start: start.unix(), end: end.unix(), step,
+      // broker 参数仅在选择单个 Broker 时传（'all' 不传，注册表模板两态）；cluster 由服务端按路由 :id 注入
+      const bArgs = selectedBroker === 'all' ? undefined : { broker: selectedBroker }
+
+      const rangeQuery = (id: string, key: string, args?: Record<string, string>): BatchQueryItemV2 => ({
+        id, key, start: startUnix, end: endUnix, step: queryStep, args,
       })
 
-      const instantQuery = (id: string, query: string): BatchQueryItem => ({
-        id, query, start: instantStart.unix(), end: instantEnd.unix(), step: '60s',
+      // 2026-12-11：10 张瞬时卡不再用 instant:true——即时查询按 VM lookback 窗口回看，
+      // 与 30s 采集节奏存在赛跑，窗口错位时返回空 result（status=success 但无数据，卡片静默空白）。
+      // 改为「最近 1 分钟 + step 60s」的 range 查询（点数 1），与 ClusterOverview 瞬时卡同模式免疫。
+      const instantQuery = (id: string, key: string, args?: Record<string, string>): BatchQueryItemV2 => ({
+        id, key, start: instantStart, end: instantEnd, step: '60s', args,
       })
 
-      const queries: BatchQueryItem[] = [
-        rangeQuery('pro', q('pro', `kafka_network_requestmetrics_totaltimems{app="kmanager",cluster_id="${clusterId}",request="Produce"${brokerFilter}}`)),
-        rangeQuery('fetch', q('fetch', `kafka_network_requestmetrics_totaltimems{app="kmanager",cluster_id="${clusterId}",request="FetchConsumer"${brokerFilter}}`)),
-        rangeQuery('follower', q('follower', `kafka_network_requestmetrics_totaltimems{app="kmanager",cluster_id="${clusterId}",request="FetchFollower"${brokerFilter}}`)),
-        rangeQuery('lag', q('lag', `kafka_server_replicafetchermanager_maxlag{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('bytesIn', q('bytesIn', `rate(kafka_server_brokertopicmetrics_bytesin_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('bytesOut', q('bytesOut', `rate(kafka_server_brokertopicmetrics_bytesout_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('queueTime', q('queueTime', `kafka_network_requestmetrics_requestqueuetimems{app="kmanager",cluster_id="${clusterId}",request="Produce"${brokerFilter}}`)),
-        rangeQuery('localTime', q('localTime', `kafka_network_requestmetrics_localtimems{app="kmanager",cluster_id="${clusterId}",request="Produce"${brokerFilter}}`)),
-        rangeQuery('remoteTime', q('remoteTime', `kafka_network_requestmetrics_remotetimems{app="kmanager",cluster_id="${clusterId}",request="FetchConsumer"${brokerFilter}}`)),
-        rangeQuery('throttleTime', q('throttleTime', `kafka_network_requestmetrics_throttletimems{app="kmanager",cluster_id="${clusterId}",request="Produce"${brokerFilter}}`)),
-        rangeQuery('errors', q('errors', `sum by (request, error) (rate(kafka_network_requestmetrics_errors_total{app="kmanager",cluster_id="${clusterId}",error!~"NONE"${brokerFilter}}[30s]))`)),
-        rangeQuery('replIn', q('replIn', `rate(kafka_server_brokertopicmetrics_replicationbytesin_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('replOut', q('replOut', `rate(kafka_server_brokertopicmetrics_replicationbytesout_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('reassignIn', q('reassignIn', `rate(kafka_server_brokertopicmetrics_reassignmentbytesin_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('reassignOut', q('reassignOut', `rate(kafka_server_brokertopicmetrics_reassignmentbytesout_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('isrShrinks', q('isrShrinks', `rate(kafka_server_replicamanager_isrshrinks_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('isrExpands', q('isrExpands', `rate(kafka_server_replicamanager_isrexpands_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('responseQueue', q('responseQueue', `kafka_network_requestchannel_responsequeuesize{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('handlerIdle', q('handlerIdle', `kafka_server_kafkarequesthandlerpool_requesthandleravgidle_percent{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('networkIdle', q('networkIdle', `kafka_network_socketserver_networkprocessoravgidlepercent{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('diskRead', q('diskRead', `rate(kafka_server_kafkaserver_linux_disk_read_bytes{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('diskWrite', q('diskWrite', `rate(kafka_server_kafkaserver_linux_disk_write_bytes{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        instantQuery('isrFailed', q('isrFailed', `sum(kafka_server_replicamanager_failedisrupdates_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        rangeQuery('ctrlEventQueue', q('ctrlEventQueue', `kafka_controller_controllereventmanager_eventqueuetimems{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        instantQuery('uncleanLeader', q('uncleanLeader', `sum(kafka_controller_controllerstats_uncleanleaderelections_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        rangeQuery('delayedOps', q('delayedOps', `kafka_server_delayedoperationpurgatory_numdelayedoperations{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('purgatory', q('purgatory', `kafka_server_delayedoperationpurgatory_purgatorysize{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        instantQuery('fetchExpires', q('fetchExpires', `sum(kafka_server_delayedfetchmetrics_expires_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        rangeQuery('minFetch', q('minFetch', `kafka_server_replicafetchermanager_minfetchrate{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        instantQuery('failedParts', q('failedParts', `max(kafka_server_replicafetchermanager_failedpartitionscount{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        instantQuery('deadThreads', q('deadThreads', `max(kafka_server_replicafetchermanager_deadthreadcount{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        rangeQuery('logFlush', q('logFlush', `kafka_log_logflushstats_logflushrateandtimems{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('cpu', q('cpu', `rate(process_cpu_seconds_total{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}[30s])`)),
-        rangeQuery('resMem', q('resMem', `process_resident_memory_bytes{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('virtMem', q('virtMem', `process_virtual_memory_bytes{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        instantQuery('procStart', q('procStart', `max(process_start_time_seconds{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        instantQuery('maxFds', q('maxFds', `max(process_max_fds{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        rangeQuery('openFds', q('openFds', `process_open_fds{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('cleanerDirty', q('cleanerDirty', `kafka_log_logcleanermanager_max_dirty_percent{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('cleanerSince', q('cleanerSince', `kafka_log_logcleanermanager_time_since_last_run_ms{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('cleanerBytes', q('cleanerBytes', `kafka_log_logcleanermanager_uncleanable_bytes{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        instantQuery('cleanerParts', q('cleanerParts', `max(kafka_log_logcleanermanager_uncleanable_partitions_count{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        rangeQuery('cleanerRecopy', q('cleanerRecopy', `kafka_log_logcleaner_cleaner_recopy_percent{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        instantQuery('cleanerDead', q('cleanerDead', `max(kafka_log_logcleaner_deadthreadcount{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        rangeQuery('cleanerBuf', q('cleanerBuf', `kafka_log_logcleaner_max_buffer_utilization_percent{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('cleanerClean', q('cleanerClean', `kafka_log_logcleaner_max_clean_time_secs{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('cleanerCompact', q('cleanerCompact', `kafka_log_logcleaner_max_compaction_delay_secs{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('jvmGc', q('jvmGc', `jvm_gc_collection_seconds_sum{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('jvmGcCount', q('jvmGcCount', `jvm_gc_collection_seconds_count{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('jvmMem', q('jvmMem', `jvm_memory_pool_collection_used_bytes{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        rangeQuery('jvmThreads', q('jvmThreads', `jvm_threads_current{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
-        instantQuery('jvmDead', q('jvmDead', `max(jvm_threads_deadlocked{app="kmanager",cluster_id="${clusterId}"${brokerFilter}})`)),
-        rangeQuery('jvmBuf', q('jvmBuf', `jvm_buffer_pool_used_bytes{app="kmanager",cluster_id="${clusterId}"${brokerFilter}}`)),
+      const queries: BatchQueryItemV2[] = [
+        rangeQuery('pro', 'pro', bArgs),
+        rangeQuery('fetch', 'fetch', bArgs),
+        rangeQuery('follower', 'follower', bArgs),
+        rangeQuery('lag', 'brokerMonitor.lag', bArgs),
+        rangeQuery('bytesIn', 'brokerMonitor.bytesIn', bArgs),
+        rangeQuery('bytesOut', 'brokerMonitor.bytesOut', bArgs),
+        rangeQuery('queueTime', 'queueTime', bArgs),
+        rangeQuery('localTime', 'localTime', bArgs),
+        rangeQuery('remoteTime', 'remoteTime', bArgs),
+        rangeQuery('throttleTime', 'throttleTime', bArgs),
+        rangeQuery('errors', 'errors', bArgs),
+        rangeQuery('replIn', 'replIn', bArgs),
+        rangeQuery('replOut', 'replOut', bArgs),
+        rangeQuery('reassignIn', 'reassignIn', bArgs),
+        rangeQuery('reassignOut', 'reassignOut', bArgs),
+        rangeQuery('isrShrinks', 'isrShrinks', bArgs),
+        rangeQuery('isrExpands', 'isrExpands', bArgs),
+        rangeQuery('responseQueue', 'responseQueue', bArgs),
+        rangeQuery('handlerIdle', 'handlerIdle', bArgs),
+        rangeQuery('networkIdle', 'networkIdle', bArgs),
+        rangeQuery('diskRead', 'diskRead', bArgs),
+        rangeQuery('diskWrite', 'diskWrite', bArgs),
+        instantQuery('isrFailed', 'isrFailed', bArgs),
+        rangeQuery('ctrlEventQueue', 'ctrlEventQueue', bArgs),
+        instantQuery('uncleanLeader', 'uncleanLeader', bArgs),
+        rangeQuery('delayedOps', 'delayedOps', bArgs),
+        rangeQuery('purgatory', 'purgatory', bArgs),
+        instantQuery('fetchExpires', 'fetchExpires', bArgs),
+        rangeQuery('minFetch', 'minFetch', bArgs),
+        instantQuery('failedParts', 'failedParts', bArgs),
+        instantQuery('deadThreads', 'deadThreads', bArgs),
+        rangeQuery('logFlush', 'logFlush', bArgs),
+        rangeQuery('cpu', 'cpu', bArgs),
+        rangeQuery('resMem', 'resMem', bArgs),
+        rangeQuery('virtMem', 'virtMem', bArgs),
+        instantQuery('procStart', 'procStart', bArgs),
+        instantQuery('maxFds', 'maxFds', bArgs),
+        rangeQuery('openFds', 'openFds', bArgs),
+        rangeQuery('cleanerDirty', 'cleanerDirty', bArgs),
+        rangeQuery('cleanerSince', 'cleanerSince', bArgs),
+        rangeQuery('cleanerBytes', 'cleanerBytes', bArgs),
+        instantQuery('cleanerParts', 'cleanerParts', bArgs),
+        rangeQuery('cleanerRecopy', 'cleanerRecopy', bArgs),
+        instantQuery('cleanerDead', 'cleanerDead', bArgs),
+        rangeQuery('cleanerBuf', 'cleanerBuf', bArgs),
+        rangeQuery('cleanerClean', 'cleanerClean', bArgs),
+        rangeQuery('cleanerCompact', 'cleanerCompact', bArgs),
+        rangeQuery('jvmGc', 'jvmGc', bArgs),
+        rangeQuery('jvmGcCount', 'jvmGcCount', bArgs),
+        rangeQuery('jvmMem', 'jvmMem', bArgs),
+        rangeQuery('jvmThreads', 'jvmThreads', bArgs),
+        instantQuery('jvmDead', 'jvmDead', bArgs),
+        rangeQuery('jvmBuf', 'jvmBuf', bArgs),
       ]
 
-      const { data: batchRes } = await metricsAPI.batchQuery(queries)
+      // 单次批量请求（V2：路由绑定集群 :id，RequireClusterAccess 生效）
+      const { data: batchRes } = await metricsAPI.batchQueryV2(cluster.cluster_id, queries)
       const r = batchRes.results
-      const getMulti = (id: string): any => extractMultiSeries(r[id])
-      const getInstant = (id: string) => extractInstantValue(r[id])
+
+      // error 响应窄化为 undefined → null（「暂无数据」，REQ-D4 失败不伪装成 0）
+      const successOf = (id: string): VMQueryResponse | undefined => {
+        const resp = r[id]
+        return resp?.status === 'success' ? resp : undefined
+      }
+      const getInstant = (id: string) => extractInstantValue(successOf(id))
+
+      // 公共时间轴：unix 秒刻度 + formatTimeLabel 标签（点数口径与后端一致，REQ-D1/D2）
+      const axisUnix: number[] = buildTimeAxis(startUnix, endUnix, queryStep, { format: (u) => String(u) }).map(Number)
+      const fullTimes: string[] = axisUnix.map(u => formatTimeLabel(u, durationHours))
+      setFullTimes(fullTimes)
+
+      // V2 提取：Raw 序列按 unix 秒对齐公共轴后转图表结构（extractMultiSeries 的 V2 等价）
+      const getMulti = (id: string) => {
+        const m = extractMultiSeriesRawByBroker(r[id])
+        const brokers: BrokerRecord = {}
+        Object.entries(m.brokers).forEach(([bid, s]) => {
+          const c = rawSeriesToChart(s, axisUnix, fullTimes)
+          if (c) brokers[bid] = c
+        })
+        return { single: rawSeriesToChart(m.single, axisUnix, fullTimes), brokers }
+      }
+      const errorsChart: BrokerRecord = {}
+      Object.entries(extractErrorRateRaw(r['errors'])).forEach(([k, s]) => {
+        const c = rawSeriesToChart(s, axisUnix, fullTimes)
+        if (c) errorsChart[k] = c
+      })
+      const errorsRes = errorsChart
 
       const proRes = getMulti('pro')
       const fetchRes = getMulti('fetch')
@@ -325,7 +390,6 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
       const localTimeRes = getMulti('localTime')
       const remoteTimeRes = getMulti('remoteTime')
       const throttleTimeRes = getMulti('throttleTime')
-      const errorsRes = extractErrorRate(r['errors'])
       const replicationInRes = getMulti('replIn')
       const replicationOutRes = getMulti('replOut')
       const reassignmentInRes = getMulti('reassignIn')
@@ -394,7 +458,7 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
       setBrokerLocalTimeData(localTimeRes)
       setBrokerRemoteTimeData(remoteTimeRes)
       setBrokerThrottleTimeData(throttleTimeRes)
-      setBrokerErrorsData(errorsRes || {})
+      setBrokerErrorsData(errorsRes)
       setBrokerReplicationInData(replicationInRes)
       setBrokerReplicationOutData(replicationOutRes)
       setBrokerReassignmentInData(reassignmentInRes)
@@ -406,28 +470,28 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
       setBrokerNetworkIdleData(networkIdleRes)
       setBrokerDiskReadData(diskReadRes)
       setBrokerDiskWriteData(diskWriteRes)
-      setBrokerIsrUpdatesFailed(isrUpdatesFailedRes || 0)
+      setBrokerIsrUpdatesFailed(isrUpdatesFailedRes)
       setBrokerControllerEventQueueData(controllerEventQueueRes)
-      setBrokerUncleanLeaderElections(uncleanLeaderElectionsRes || 0)
+      setBrokerUncleanLeaderElections(uncleanLeaderElectionsRes)
       setBrokerDelayedOperationsData(delayedOpsRes)
       setBrokerPurgatorySizeData(purgatorySizeRes)
-      setBrokerDelayedFetchExpires(delayedFetchExpiresRes || 0)
+      setBrokerDelayedFetchExpires(delayedFetchExpiresRes)
       setBrokerMinFetchRateData(minFetchRateRes)
-      setBrokerFailedPartitionsCount(failedPartitionsRes || 0)
-      setBrokerDeadThreadCount(deadThreadRes || 0)
+      setBrokerFailedPartitionsCount(failedPartitionsRes)
+      setBrokerDeadThreadCount(deadThreadRes)
       setBrokerLogFlushTimeData(logFlushTimeRes)
       setBrokerProcessCpuData(processCpuRes)
       setBrokerProcessResidentMemoryData(processResMemRes)
       setBrokerProcessVirtualMemoryData(processVirtMemRes)
-      setBrokerProcessStartTime(processStartRes || 0)
-      setBrokerProcessMaxFds(processMaxFdsRes || 0)
+      setBrokerProcessStartTime(processStartRes)
+      setBrokerProcessMaxFds(processMaxFdsRes)
       setBrokerProcessOpenFdsData(processOpenFdsRes)
       setBrokerLogCleanerMaxDirtyData(cleanerMaxDirtyRes)
       setBrokerLogCleanerTimeSinceLastRunData(cleanerTimeSinceRes)
       setBrokerLogCleanerUncleanableBytesData(cleanerUncleanableBytesRes)
-      setBrokerLogCleanerUncleanablePartitions(cleanerUncleanablePartRes || 0)
+      setBrokerLogCleanerUncleanablePartitions(cleanerUncleanablePartRes)
       setBrokerLogCleanerRecopyData(cleanerRecopyRes)
-      setBrokerLogCleanerDeadThreads(cleanerDeadThreadsRes || 0)
+      setBrokerLogCleanerDeadThreads(cleanerDeadThreadsRes)
       setBrokerLogCleanerMaxBufferData(cleanerMaxBufRes)
       setBrokerLogCleanerMaxCleanTimeData(cleanerMaxCleanRes)
       setBrokerLogCleanerMaxCompactionDelayData(cleanerMaxCompactRes)
@@ -435,39 +499,33 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
       setBrokerJvmGcCountData(jvmGcCountRes)
       setBrokerJvmMemoryPoolData(jvmMemPoolRes)
       setBrokerJvmThreadsData(jvmThreadsRes)
-      setBrokerJvmDeadlockedThreads(jvmDeadlockedRes || 0)
+      setBrokerJvmDeadlockedThreads(jvmDeadlockedRes)
       setBrokerJvmBufferPoolData(jvmBufPoolRes)
 
-      // 当时间范围达到 24 小时时，使用包含日期的格式，避免不同日期的相同时间点重叠
-      const { start: startTs, end: endTs, step: stepStr } = getTimeRange()
-      const durationHours = endTs.diff(startTs, 'hour', true)
-      const timeFormat = durationHours >= 24 ? 'MM-DD HH:mm' : 'HH:mm'
-      const times: string[] = []
-      let cursor = startTs
-      while (cursor.isBefore(endTs) || cursor.isSame(endTs, 'minute')) {
-        times.push(cursor.format(timeFormat))
-        cursor = cursor.add(parseInt(stepStr), 'second')
-      }
-      setFullTimes(times)
+      // 时间轴已改公共 buildTimeAxis + formatTimeLabel（unix 对齐 + ≥24h 带日期标签，REQ-D1/D2）
     } catch (error) {
       console.error('Failed to load broker chart data', error)
     } finally {
       setBrokerChartLoading(false)
     }
-  }, [cluster, selectedBroker, getTimeRange, jmxAvailable, overrides])
+  }, [cluster, selectedBroker, getTimeRange, jmxAvailable])
+
+  // Task 5.1：合并挂载双请求（:459-470 两个 useEffect 都调 loadBrokerChartData，激活即双发）；
+  // 合并后单次激活/筛选/时段变化仅 1 个 batch-query。
+  // Task 13.1：接入 useAsyncLoad 序号防护——切换 broker/时段时旧响应不再覆盖新数据；
+  // useAutoRefresh 60s 自动刷新（document.hidden 暂停，回前台立即补刷）。
+  const { run: guardLoad } = useAsyncLoad()
+  const reloadAll = useCallback(
+    () => Promise.all([guardLoad(loadBrokerOverview), guardLoad(loadBrokerChartData)]),
+    [guardLoad, loadBrokerOverview, loadBrokerChartData]
+  )
+  const { lastUpdatedAt } = useAutoRefresh(reloadAll, { enabled: activeTab === 'broker' && Boolean(cluster) })
 
   useEffect(() => {
     if (activeTab === 'broker' && cluster) {
-      loadBrokerOverview()
-      loadBrokerChartData()
+      void reloadAll()
     }
-  }, [activeTab, cluster, loadBrokerOverview, loadBrokerChartData])
-
-  useEffect(() => {
-    if (activeTab === 'broker' && cluster) {
-      loadBrokerChartData()
-    }
-  }, [selectedBroker, quickRange, customRange, timeRange])
+  }, [activeTab, cluster?.cluster_id, selectedBroker, quickRange, timeRange, customRange, jmxAvailable, reloadAll])
 
   // ─── Chart data builders (merged 43→23) ───
 
@@ -513,7 +571,20 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
   const chartKey = `${selectedBroker}-${quickRange}`
 
   // 23 merged chart definitions
-  const chartItems = jmxAvailable ? [
+  // 2026-12-11：jmxAvailable=false 时渲染显式降级提示，替代静默空白
+  //（整页图表被门控为空渲染时，页面无反馈——无法区分「JMX 未配置」与「数据加载失败」）。
+  if (!jmxAvailable) {
+    return (
+      <Alert
+        message="JMX Exporter 不可用"
+        description="Broker 监控依赖 JMX Exporter 指标。请在集群配置中设置 JMX Exporter URL 后重试；集群概览页同时会显示该告警。"
+        type="warning"
+        showIcon
+        style={{ marginBottom: 16 }}
+      />
+    )
+  }
+  const chartItems = [
     // ─── 延迟 ───
     { i: 'bk-replica-lag', x: 0, y: 0, w: 6, h: 6, group: '延迟', component:
       <div className="bento-card"><div className="bento-card-inner">
@@ -713,7 +784,7 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
         <EChartsReact echarts={echarts} key={`jt-${chartKey}`} option={mkBrokerChart(brokerJvmThreadsData, '个')} style={{ height: 220 }} notMerge={true} />
       </div></div>,
     },
-  ] : []
+  ]
 
   // ─── Render ───
 
@@ -731,6 +802,11 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
             ...brokerList.map(b => ({ label: `Broker ${b.id} (${b.host})`, value: b.id })),
           ]}
         />
+        {lastUpdatedAt && (
+          <span style={{ fontSize: 12, color: 'var(--text-3)', whiteSpace: 'nowrap' }}>
+            更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')}
+          </span>
+        )}
         <PromqlDebugButton onClick={() => setDebugOpen(true)} overrideCount={Object.keys(overrides).length} />
       </div>
 

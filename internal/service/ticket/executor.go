@@ -52,8 +52,8 @@ func (r *executeResult) toJSON() string {
 
 // credentialData 新建 SCRAM 用户的凭证（加密存储，一次性查看）
 type credentialData struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username  string `json:"username"`
+	Password  string `json:"password"`
 	Mechanism string `json:"mechanism"`
 }
 
@@ -215,6 +215,7 @@ func (e *executor) executePermissionGrantItem(ctx context.Context, ticket *model
 
 	// 1. 按需新建用户（幂等：已存在则跳过，不覆盖密码）。
 	// new_user：仅当不存在时建（已存在视为跳过）；auto（批量）：存在则仅授权
+	var createdCred *credentialData
 	if form.Mode == ModeNewUser || form.Mode == ModeAuto {
 		password, genErr := generatePassword(24)
 		if genErr != nil {
@@ -229,11 +230,11 @@ func (e *executor) executePermissionGrantItem(ctx context.Context, ticket *model
 		switch {
 		case err == nil:
 			result.addCreated(fmt.Sprintf("SCRAM 用户 %s（%s）", item.Username, form.Mechanism))
-			return &credentialData{
+			createdCred = &credentialData{
 				Username:  item.Username,
 				Password:  password,
 				Mechanism: form.Mechanism,
-			}, nil
+			}
 		case errors.Is(err, scram.ErrUserAlreadyExists):
 			result.addSkipped(fmt.Sprintf("SCRAM 用户 %s 已存在，跳过创建", item.Username))
 		default:
@@ -273,7 +274,7 @@ func (e *executor) executePermissionGrantItem(ctx context.Context, ticket *model
 			ResourcePattern: models.PatternType(rule.ResourcePattern),
 			Principal:       principal,
 			Operation:       models.OperationType(rule.Operation),
-			PermissionType:   models.PermissionTypeAllow,
+			PermissionType:  models.PermissionTypeAllow,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to create acl %s %s %s: %w",
@@ -283,7 +284,7 @@ func (e *executor) executePermissionGrantItem(ctx context.Context, ticket *model
 			strings.ToUpper(rule.ResourceType), rule.ResourceName, rule.ResourcePattern, rule.Operation, principal))
 	}
 
-	return nil, nil
+	return createdCred, nil
 }
 
 // generatePassword 生成随机密码（排除易混淆字符）

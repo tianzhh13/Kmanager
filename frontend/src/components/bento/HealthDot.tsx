@@ -1,6 +1,7 @@
 import React from 'react'
 
-export type HealthStatus = 'healthy' | 'warning' | 'error' | 'unknown'
+// 健康态：healthy(正常) | degraded(降级-单一方异常) | unhealthy(异常-双方都不通) | unknown(未知)
+export type HealthStatus = 'healthy' | 'degraded' | 'unhealthy' | 'unknown'
 
 export interface HealthDotProps {
   status: HealthStatus
@@ -15,9 +16,11 @@ const HealthDot: React.FC<HealthDotProps> = ({
   className = '',
   style,
 }) => {
+  // 映射到现有的 CSS 类名
+  const cssStatus = status === 'unhealthy' ? 'error' : status === 'degraded' ? 'warning' : status
   const classes = [
     'bento-health-dot',
-    `bento-health-dot--${status}`,
+    `bento-health-dot--${cssStatus}`,
     !pulse && 'bento-health-dot--no-pulse',
     className,
   ].filter(Boolean).join(' ')

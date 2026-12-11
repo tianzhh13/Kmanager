@@ -1,26 +1,27 @@
 import { useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Spin, message } from 'antd'
-import { clusterAPI } from '../services/cluster'
-import { metricsAPI, ClusterMetricsResponse } from '../services/metrics'
+import { Spin } from 'antd'
 import { Dayjs } from 'dayjs'
+import dayjs from 'dayjs'
+import { useClusterMetrics } from '../hooks/useClusterMetrics'
+import { useAutoRefresh } from '../hooks/useAutoRefresh'
 import ClusterOverview from './monitor/ClusterOverview'
 import BrokerMonitor from './monitor/BrokerMonitor'
 import TopicMonitor from './monitor/TopicMonitor'
 import Messages from './monitor/Messages'
 import MonitorControls from './monitor/MonitorControls'
 
-interface ClusterOption {
-  cluster_id: number
-  cluster_name: string
-}
-
 const ClusterMonitor: React.FC = () => {
 	  const [searchParams, setSearchParams] = useSearchParams()
-	  const [loading, setLoading] = useState(false)
-	  const [clusters, setClusters] = useState<ClusterOption[]>([])
-	  const [selectedCluster, setSelectedCluster] = useState<ClusterOption | null>(null)
-	  const [metrics, setMetrics] = useState<ClusterMetricsResponse | null>(null)
+	  // Task 13.2：与 Monitor.tsx 共享数据层 hook（入口保留，逻辑去重）
+	  const {
+	    clusters,
+	    selectedCluster,
+	    setSelectedCluster,
+	    metrics,
+	    metricsLoading: loading,
+	    reloadMetrics,
+	  } = useClusterMetrics(searchParams.get('clusterId'))
 
 	  const [timeRange, setTimeRange] = useState<'quick' | 'custom'>('quick')
 	  const [quickRange, setQuickRange] = useState<string>('1h')
@@ -55,43 +56,8 @@ const ClusterMonitor: React.FC = () => {
     }
   }, [selectedCluster?.cluster_id])
 
-  useEffect(() => {
-    const loadClusters = async () => {
-      try {
-        const res = await clusterAPI.list(1, 100)
-        setClusters(res.data || [])
-        if (res.data?.length > 0) {
-          const clusterIdParam = searchParams.get('clusterId')
-
-          if (clusterIdParam) {
-            const targetCluster = res.data.find((c: ClusterOption) => c.cluster_id === parseInt(clusterIdParam))
-            setSelectedCluster(targetCluster || res.data[0])
-          } else {
-            setSelectedCluster(res.data[0])
-          }
-        }
-      } catch (error) {
-        message.error('加载集群列表失败')
-      }
-    }
-    loadClusters()
-  }, [])
-
-  useEffect(() => {
-    const loadMetrics = async () => {
-      if (!selectedCluster) return
-      setLoading(true)
-      try {
-        const res = await metricsAPI.getClusterMetrics(selectedCluster.cluster_id)
-        setMetrics(res.data)
-      } catch (error) {
-        message.error('加载监控数据失败')
-      } finally {
-        setLoading(false)
-      }
-    }
-    loadMetrics()
-  }, [selectedCluster])
+  // Task 13.1：60s 自动刷新（页面隐藏暂停）+ 新鲜度标注
+  const { lastUpdatedAt } = useAutoRefresh(reloadMetrics, { enabled: Boolean(selectedCluster) })
 
   const tabs = [
     { key: 'overview', label: '集群概览' },
@@ -107,6 +73,11 @@ const ClusterMonitor: React.FC = () => {
           <div>
             <h1>监控中心</h1>
             <div className="page-accent-line" />
+            {lastUpdatedAt && (
+              <span style={{ fontSize: 12, color: 'var(--text-3)' }}>
+                更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')} · 每 60s 自动刷新
+              </span>
+            )}
           </div>
           <MonitorControls
             selectedCluster={selectedCluster?.cluster_id}

@@ -1,25 +1,26 @@
 import { useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Spin, message } from 'antd'
-import { clusterAPI } from '../services/cluster'
-import { metricsAPI, ClusterMetricsResponse } from '../services/metrics'
+import { Spin } from 'antd'
 import { Dayjs } from 'dayjs'
+import dayjs from 'dayjs'
+import { useClusterMetrics } from '../hooks/useClusterMetrics'
+import { useAutoRefresh } from '../hooks/useAutoRefresh'
 import ClusterOverview from './monitor/ClusterOverview'
 import BrokerMonitor from './monitor/BrokerMonitor'
 import TopicMonitor from './monitor/TopicMonitor'
 import MonitorControls from './monitor/MonitorControls'
 
-interface ClusterOption {
-  cluster_id: number
-  cluster_name: string
-}
-
 const Monitor: React.FC = () => {
 	  const [searchParams, setSearchParams] = useSearchParams()
-	  const [loading, setLoading] = useState(false)
-	  const [clusters, setClusters] = useState<ClusterOption[]>([])
-	  const [selectedCluster, setSelectedCluster] = useState<ClusterOption | null>(null)
-	  const [metrics, setMetrics] = useState<ClusterMetricsResponse | null>(null)
+	  // Task 13.2：集群列表/选中/监控数据加载收敛到共享 hook（竞态防护由 useAsyncLoad 提供）
+	  const {
+	    clusters,
+	    selectedCluster,
+	    setSelectedCluster,
+	    metrics,
+	    metricsLoading: loading,
+	    reloadMetrics,
+	  } = useClusterMetrics(searchParams.get('clusterId'))
 
 	  const [timeRange, setTimeRange] = useState<'quick' | 'custom'>('quick')
 	  const [quickRange, setQuickRange] = useState<string>('1h')
@@ -45,44 +46,18 @@ const Monitor: React.FC = () => {
 	  }
 
 	  useEffect(() => {
-	    const loadClusters = async () => {
-	      try {
-	        const res = await clusterAPI.list(1, 100)
-	        setClusters(res.data || [])
-	        if (res.data?.length > 0) {
-	          const clusterIdParam = searchParams.get('clusterId')
-
-	          if (clusterIdParam) {
-	            const targetCluster = res.data.find((c: ClusterOption) => c.cluster_id === parseInt(clusterIdParam))
-	            setSelectedCluster(targetCluster || res.data[0])
-	          } else {
-	            setSelectedCluster(res.data[0])
-	          }
-	        }
-	      } catch (error) {
-	        message.error('加载集群列表失败')
-	      }
+	    const params = new URLSearchParams(searchParams)
+	    if (selectedCluster) {
+	      params.set('clusterId', String(selectedCluster.cluster_id))
+	      setSearchParams(params, { replace: true })
 	    }
-	    loadClusters()
-	  }, [])
+	    // eslint-disable-next-line react-hooks/exhaustive-deps
+	  }, [selectedCluster?.cluster_id])
 
-  useEffect(() => {
-    const loadMetrics = async () => {
-      if (!selectedCluster) return
-      setLoading(true)
-      try {
-        const res = await metricsAPI.getClusterMetrics(selectedCluster.cluster_id)
-        setMetrics(res.data)
-      } catch (error) {
-        message.error('加载监控数据失败')
-      } finally {
-        setLoading(false)
-      }
-    }
-    loadMetrics()
-  }, [selectedCluster])
+	  // Task 13.1：60s 自动刷新（页面隐藏暂停），数据新鲜度标注展示于控制区旁
+	  const { lastUpdatedAt } = useAutoRefresh(reloadMetrics, { enabled: Boolean(selectedCluster) })
 
-  const tabs = [
+	  const tabs = [
     { key: 'overview', label: '集群概览' },
     { key: 'broker', label: 'Broker 监控' },
     { key: 'topic', label: 'Topic 监控' },
@@ -96,6 +71,12 @@ const Monitor: React.FC = () => {
           <div>
             <h1>监控中心</h1>
             <div className="page-accent-line" />
+            {/* Task 13.1 数据新鲜度标注（REQ-D4） */}
+            {lastUpdatedAt && (
+              <span style={{ fontSize: 12, color: 'var(--text-3)' }}>
+                更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')} · 每 60s 自动刷新
+              </span>
+            )}
           </div>
           <MonitorControls
             selectedCluster={selectedCluster?.cluster_id}

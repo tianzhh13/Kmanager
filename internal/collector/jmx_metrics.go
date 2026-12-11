@@ -3,12 +3,17 @@ package collector
 import (
 	"context"
 	"strconv"
+	"sync/atomic"
 
 	"kafka-management-platform/internal/logger"
 	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/service/monitor"
 	"kafka-management-platform/pkg/victoriametrics"
 )
+
+// jmxBrokerMapMissTotal 累计 brokerHostMap 未命中而跳过写入的 broker 轮次（REQ-C2）。
+// 包级内部计数，供 Task 12 平台自指标（kmanager_collector_*）接入；本任务不对外暴露。
+var jmxBrokerMapMissTotal atomic.Int64
 
 // collectJMXMetrics 采集 JMX Exporter 指标（per-broker 粒度）
 // brokerHostMap: host → broker_id 映射，用于匹配实际 Kafka broker ID
@@ -102,14 +107,25 @@ func (c *Collector) collectJMXMetricsWithBrokerMap(ctx context.Context, cluster 
 		}
 
 		for _, broker := range rawMetrics {
+			// brokerHostMap 未命中（AdminClient 元数据缺失或 host 不匹配）：
+			// 记录失败计数并降级为 JMX URL 下标回退写入（原重构前的既有行为）。
+			// 2026-12-11 修复：REQ-C2 的「整台跳过」会把 host 别名/IP 不一致等
+			// 可恢复部署差异放大为全集群 JMX 数据消失（线上集群概览/Broker 监控
+			// 全部图表无数据），数据可用性优先于 broker_id 纯度；真实映射存在时
+			// 仍走上面的 actualBrokerID 路径。
+			actualBrokerID, mapped := brokerHostMap[broker.BrokerHost]
+			if !mapped {
+				jmxBrokerMapMissTotal.Add(1)
+				logger.Warn("JMX broker host not matched AdminClient metadata, falling back to URL index",
+					"component", "collector",
+					"cluster_id", cluster.ClusterID,
+					"broker_host", broker.BrokerHost,
+					"fallback_broker_id", broker.BrokerID)
+				actualBrokerID = broker.BrokerID
+			}
 			brokerLabels := make(map[string]string)
 			for k, v := range baseLabels {
 				brokerLabels[k] = v
-			}
-			// 使用实际 Kafka broker ID（如果可用），否则用 JMX 序号
-			actualBrokerID := broker.BrokerID
-			if id, ok := brokerHostMap[broker.BrokerHost]; ok {
-				actualBrokerID = id
 			}
 			brokerLabels["broker_id"] = strconv.Itoa(actualBrokerID)
 			brokerLabels["broker_host"] = broker.BrokerHost

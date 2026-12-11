@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Button, Modal, Form, Input, Select, message, Upload } from 'antd'
+import { Alert, Button, Modal, Form, Input, Select, message, Upload } from 'antd'
 import { PlusOutlined, EditOutlined, DeleteOutlined, UploadOutlined } from '@ant-design/icons'
 import { useAppDispatch, useAppSelector } from '../store/hooks'
 import { fetchClusters, createCluster, updateCluster, deleteCluster, testConnectionForCreate } from '../store/slices/clusterSlice'
@@ -27,32 +27,43 @@ const ClusterList: React.FC = () => {
   const [uploadingKeytab, setUploadingKeytab] = useState(false)
   const [searchText, setSearchText] = useState('')
   const [statsClusters, setStatsClusters] = useState<ClusterWithStats[]>([])
+  const [statsLoading, setStatsLoading] = useState(false)
+  const [statsError, setStatsError] = useState(false)
+
+  const loadStats = async () => {
+    setStatsLoading(true)
+    setStatsError(false)
+    try {
+      const res = await clusterAPI.listWithStats(page, pageSize)
+      setStatsClusters(res.data || [])
+    } catch {
+      setStatsError(true)
+    } finally {
+      setStatsLoading(false)
+    }
+  }
+
+  const loadAllData = () => {
+    dispatch(fetchClusters({ page, pageSize }))
+    void loadStats()
+  }
 
   useEffect(() => {
     loadAllData()
   }, [dispatch, page, pageSize])
 
-  const loadAllData = () => {
-    dispatch(fetchClusters({ page, pageSize }))
-    // Also fetch with stats for health dots
-    clusterAPI.listWithStats(1, 100).then(res => {
-      setStatsClusters(res.data || [])
-    }).catch(() => {})
-  }
-
-  // 监听 deleteCluster 完成，刷新 stat 卡片
+  // 健康态由 Collector 定期写入数据库，轻量刷新集群列表以展示最新状态。
   useEffect(() => {
-    // 通过 Redux 状态变化触发刷新
-    if (!loading) {
-      clusterAPI.listWithStats(1, 100).then(res => {
-        setStatsClusters(res.data || [])
-      }).catch(() => {})
-    }
-  }, [clusters.length])
+    const timer = window.setInterval(() => {
+      dispatch(fetchClusters({ page, pageSize }))
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [dispatch, page, pageSize])
 
-  const getHealthStatus = (clusterId: number): string => {
-    const sc = statsClusters.find(c => c.cluster_id === clusterId)
-    return sc?.health_status || 'unknown'
+  const getHealthStatus = (clusterId: number): 'healthy' | 'degraded' | 'unhealthy' | 'unknown' => {
+    const cluster = clusters.find(c => c.cluster_id === clusterId)
+    const stats = statsClusters.find(c => c.cluster_id === clusterId)
+    return cluster?.health_status || stats?.health_status || 'unknown'
   }
 
   const filteredClusters = clusters.filter(c =>
@@ -142,8 +153,10 @@ const ClusterList: React.FC = () => {
       form.resetFields()
       setAuthType('none')
       setKeytabFile(null)
-      setKeytabTempId('')
-      dispatch(fetchClusters({ page, pageSize }))
+	      setKeytabTempId('')
+	      dispatch(fetchClusters({ page, pageSize }))
+	      void loadStats()
+
     } catch (error: any) {
       message.error(error || '创建失败')
     } finally {
@@ -174,8 +187,10 @@ const ClusterList: React.FC = () => {
       message.success('更新成功')
       setIsEditModal(false)
       setEditingCluster(null)
-      form.resetFields()
-      dispatch(fetchClusters({ page, pageSize }))
+	      form.resetFields()
+	      dispatch(fetchClusters({ page, pageSize }))
+	      void loadStats()
+
     } catch (error: any) {
       message.error(error || '更新失败')
     }
@@ -189,8 +204,11 @@ const ClusterList: React.FC = () => {
       cancelText: '取消',
       onOk: async () => {
         try {
-          await dispatch(deleteCluster(id)).unwrap()
-          message.success('删除成功')
+	          await dispatch(deleteCluster(id)).unwrap()
+	          message.success('删除成功')
+	          dispatch(fetchClusters({ page, pageSize }))
+	          void loadStats()
+
         } catch (error: any) {
           message.error(error || '删除失败')
         }
@@ -305,6 +323,17 @@ const ClusterList: React.FC = () => {
         </div>
       </div>
 
+      {statsError && (
+        <Alert
+          type="error"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="集群实时统计加载失败"
+          description="集群基本信息仍可用；Broker、Topic 数量和健康状态暂时未知。"
+          action={<Button size="small" loading={statsLoading} onClick={() => void loadStats()}>重试</Button>}
+        />
+      )}
+
       {/* Stat cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 16, marginBottom: 20 }}>
         <StatCard label="CLUSTER TOTAL" value={total} />
@@ -323,10 +352,12 @@ const ClusterList: React.FC = () => {
       {/* Card Grid */}
       <div className="cluster-card-grid">
         {filteredClusters.map(cluster => {
-          const health = getHealthStatus(cluster.cluster_id) as 'healthy' | 'warning' | 'error' | 'unknown'
+          const health = getHealthStatus(cluster.cluster_id)
           const stats = statsClusters.find(c => c.cluster_id === cluster.cluster_id)
           const hasJMX = !!cluster.jmx_exporter_urls
-          const isError = health === 'error'
+          const healthLabel = health === 'healthy' ? 'HEALTHY' : health === 'degraded' ? 'DEGRADED' : health === 'unhealthy' ? 'UNREACHABLE' : 'UNKNOWN'
+          const healthColor = health === 'healthy' ? 'green' : health === 'degraded' ? 'orange' : health === 'unhealthy' ? 'red' : 'neutral'
+          const isError = health === 'unhealthy'
           return (
             <div key={cluster.cluster_id} className={`cluster-bento-card${isError ? ' cluster-bento-card--error' : ''}`} style={{ cursor: 'pointer' }} onClick={() => navigate(`/clusters/topics?clusterId=${cluster.cluster_id}`)}>
               <div className="cluster-bento-card-inner">
@@ -335,10 +366,14 @@ const ClusterList: React.FC = () => {
                   <HealthDot status={health} />
                   <span className="cluster-card-name">{cluster.cluster_name}</span>
                 </div>
-                <div className="cluster-card-tags">
+	                <div className="cluster-card-tags">
+	                  <LabelTag
+	                    text={healthLabel}
+	                    color={healthColor}
+	                  />
                   <LabelTag
-                    text={health === 'error' ? 'UNREACHABLE' : cluster.status === 'active' ? 'ACTIVE' : 'DISABLED'}
-                    color={health === 'error' ? 'red' : cluster.status === 'active' ? 'green' : 'orange'}
+                    text={cluster.status === 'active' ? 'ENABLED' : 'DISABLED'}
+                    color={cluster.status === 'active' ? 'neutral' : 'orange'}
                   />
                   <LabelTag
                     text={cluster.auth_type === 'none' ? 'NONE' : cluster.auth_type === 'plaintext' ? 'PLAIN' : cluster.auth_type?.toUpperCase() || 'NONE'}
@@ -352,11 +387,11 @@ const ClusterList: React.FC = () => {
                 {/* Stats footer: Brokers / Topics / JMX */}
                 <div className="cluster-card-stats">
                   <div className="cluster-card-stat">
-                    <div className="cluster-card-stat-value">{stats?.broker_count ?? '—'}</div>
+                    <div className="cluster-card-stat-value">{statsLoading ? '…' : stats?.broker_count ?? '—'}</div>
                     <div className="cluster-card-stat-label">Brokers</div>
                   </div>
                   <div className="cluster-card-stat">
-                    <div className="cluster-card-stat-value">{stats?.topic_count ?? '—'}</div>
+                    <div className="cluster-card-stat-value">{statsLoading ? '…' : stats?.topic_count ?? '—'}</div>
                     <div className="cluster-card-stat-label">Topics</div>
                   </div>
                   <div className="cluster-card-stat">

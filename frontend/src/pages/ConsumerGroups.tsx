@@ -255,11 +255,16 @@ const ConsumerGroups: React.FC = () => {
 
   const clusterSelect = (
     <Select
+      showSearch
       value={selectedClusterId ?? undefined}
       loading={clusters.length === 0}
-      className="consumer-groups-cluster-select"
+      style={{ width: 200 }}
       placeholder="选择集群"
       onChange={(v) => { setSelectedClusterId(v); setPage(1); setDetailGroup(null) }}
+      optionFilterProp="label"
+      filterOption={(input, option) =>
+        (option?.label ?? '').toString().toLowerCase().includes(input.toLowerCase())
+      }
       options={clusters.map((c) => ({ value: c.cluster_id, label: c.cluster_name }))}
     />
   )
@@ -272,8 +277,8 @@ const ConsumerGroups: React.FC = () => {
             <h1>消费组管理</h1>
             <div className="page-accent-line" />
           </div>
-          <div className="page-header-actions consumer-groups-actions">
-            <div className="consumer-groups-cluster-field">{clusterSelect}</div>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+            {clusterSelect}
             <Button icon={<SyncOutlined />} onClick={loadGroups} loading={loading}>刷新</Button>
             <Button
               icon={<ClockCircleOutlined />}
@@ -286,7 +291,7 @@ const ConsumerGroups: React.FC = () => {
       </div>
 
       {/* 统计卡片 */}
-      <div className="bento-grid bento-grid--stats">
+      <div className="bento-grid consumer-groups-stat-grid">
         <StatCard label="消费组总数" value={groups.length} icon={<TeamOutlined />} />
         <StatCard label="Stable（正常）" value={stats.byState['Stable'] ?? 0} />
         <StatCard

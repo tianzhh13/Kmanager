@@ -114,7 +114,44 @@ func TestClusterQueueKeepsSingleFlightPerCluster(t *testing.T) {
 	}
 }
 
-func TestJMXMetricsRemainAvailableWithoutKafkaBrokerMapping(t *testing.T) {
+// brokerHostMap 未命中（AdminClient 元数据缺失/host 不匹配）时：降级为 JMX URL
+// 下标回退写入并记失败计数（2026-12-11 修复：REQ-C2「整台跳过」会放大部署差异
+// 为全集群 JMX 数据消失），broker_id 取回退值；JMX Exporter 本身可达，
+// available 语义保持为「抓取成功」。
+func TestJMXMetricsFallbackToURLIndexWhenUnmapped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("kafka_server_brokertopicmetrics_messagesin_total 3\n"))
+	}))
+	defer server.Close()
+
+	cluster := &models.Cluster{
+		ClusterID:       11,
+		ClusterName:     "test-cluster",
+		JMXExporterURLs: server.URL,
+	}
+	before := jmxBrokerMapMissTotal.Load()
+	metrics, available := (&Collector{}).collectJMXMetricsWithBrokerMap(context.Background(), cluster, func() map[string]int {
+		return nil
+	})
+	after := jmxBrokerMapMissTotal.Load()
+
+	if !available {
+		t.Fatal("JMX exporter fetch success should still report available")
+	}
+	if len(metrics) != 1 {
+		t.Fatalf("unmapped broker must fall back to writing via URL index, got %d series", len(metrics))
+	}
+	if got := metrics[0].Labels["broker_id"]; got != "1" {
+		t.Fatalf("broker_id = %q, want URL index fallback 1", got)
+	}
+	if after != before+1 {
+		t.Fatalf("jmxBrokerMapMissTotal = %d, want %d (one miss recorded)", after, before+1)
+	}
+}
+
+// brokerHostMap 命中时仍使用真实 broker_id（而非 JMX URL 下标）。
+func TestJMXMetricsUsesMappedBrokerID(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("kafka_server_brokertopicmetrics_messagesin_total 3\n"))
@@ -127,7 +164,8 @@ func TestJMXMetricsRemainAvailableWithoutKafkaBrokerMapping(t *testing.T) {
 		JMXExporterURLs: server.URL,
 	}
 	metrics, available := (&Collector{}).collectJMXMetricsWithBrokerMap(context.Background(), cluster, func() map[string]int {
-		return nil
+		// httptest server host 恒为 127.0.0.1；映射到真实 broker_id 42
+		return map[string]int{"127.0.0.1": 42}
 	})
 	if !available {
 		t.Fatal("JMX exporter was not reported available")
@@ -135,12 +173,14 @@ func TestJMXMetricsRemainAvailableWithoutKafkaBrokerMapping(t *testing.T) {
 	if len(metrics) == 0 {
 		t.Fatal("JMX metrics were not converted")
 	}
-	if got := metrics[0].Labels["broker_id"]; got != "1" {
-		t.Fatalf("fallback broker_id = %q, want 1", got)
+	if got := metrics[0].Labels["broker_id"]; got != "42" {
+		t.Fatalf("broker_id = %q, want mapped 42", got)
 	}
 }
 
-func TestEvaluateClusterHealthRequiresBothSourcesToFail(t *testing.T) {
+// 健康四象限（REQ-A5）：AdminClient 探测失败即 unhealthy（无论 JMX 是否配置）；
+// AdminClient 正常但已配置的 JMX 不可用 → degraded；其余 healthy。
+func TestEvaluateClusterHealthQuadrants(t *testing.T) {
 	tests := []struct {
 		name          string
 		adminHealthy  bool
@@ -151,9 +191,9 @@ func TestEvaluateClusterHealthRequiresBothSourcesToFail(t *testing.T) {
 		{name: "all configured sources available", adminHealthy: true, jmxConfigured: true, jmxAvailable: true, want: models.ClusterHealthHealthy},
 		{name: "no jmx configured but kafka available", adminHealthy: true, want: models.ClusterHealthHealthy},
 		{name: "only jmx unavailable", adminHealthy: true, jmxConfigured: true, want: models.ClusterHealthDegraded},
-		{name: "only kafka unavailable", jmxConfigured: true, jmxAvailable: true, want: models.ClusterHealthDegraded},
+		{name: "kafka unavailable with jmx available", jmxConfigured: true, jmxAvailable: true, want: models.ClusterHealthUnhealthy},
 		{name: "both sources unavailable", jmxConfigured: true, want: models.ClusterHealthUnhealthy},
-		{name: "kafka unavailable without jmx configured", want: models.ClusterHealthDegraded},
+		{name: "kafka unavailable without jmx configured", want: models.ClusterHealthUnhealthy},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

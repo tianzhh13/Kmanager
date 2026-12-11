@@ -10,6 +10,7 @@ export interface Cluster {
   jmx_exporter_urls: string  // 多个 URL 逗号分隔
   description: string
   status: string
+  health_status?: 'healthy' | 'degraded' | 'unhealthy' | 'unknown'
   created_at: string
   updated_at: string
 }
@@ -36,7 +37,7 @@ export interface UpdateClusterRequest {
 export interface ClusterWithStats extends Cluster {
   broker_count?: number
   topic_count?: number
-  health_status?: string
+  health_status?: Cluster['health_status']
 }
 
 export interface ClusterListResponse {

@@ -11,6 +11,7 @@ import (
 	"kafka-management-platform/internal/config"
 	"kafka-management-platform/internal/handler"
 	"kafka-management-platform/internal/middleware"
+	platformmetrics "kafka-management-platform/internal/metrics"
 	"kafka-management-platform/internal/repository"
 	"kafka-management-platform/internal/service/acl"
 	"kafka-management-platform/internal/service/audit"
@@ -45,6 +46,7 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	// 全局中间件
 	r.Use(gin.Logger())
 	r.Use(gin.Recovery())
+	r.Use(platformmetrics.GinMetricsMiddleware()) // Task 12.2：HTTP 请求计数/耗时埋点（route 取全路由模板，基数有界）
 	r.Use(middleware.ErrorHandlerMiddleware())
 	r.Use(middleware.CORSMiddleware())
 	r.Use(middleware.SecurityHeadersMiddleware())
@@ -82,15 +84,22 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	ticketRepo := repository.NewTicketRepository(db)
 
 	// 初始化 VictoriaMetrics 客户端
-	vmClient := victoriametrics.NewClient(
+	vmClient := victoriametrics.NewClientWithOptions(
 		cfg.VictoriaMetrics.WriteURL,
 		cfg.VictoriaMetrics.QueryURL,
 		cfg.VictoriaMetrics.Enabled,
+		victoriametrics.ClientOptions{
+			QueryTimeout: time.Duration(cfg.VictoriaMetrics.QueryTimeout) * time.Second,
+			WriteRetry:   cfg.VictoriaMetrics.WriteRetry,
+		},
 	)
 
-	// 初始化 Kerberos Manager
-	kerberosMgr := kerberos.NewManager("./kerberos")
-	kerberosBaseDir := "./kerberos"
+	// 初始化 Kerberos Manager（base dir 单一配置源：kerberos.base_dir，Task 15.2）
+	kerberosBaseDir := cfg.Kerberos.BaseDir
+	if kerberosBaseDir == "" {
+		kerberosBaseDir = "./kerberos"
+	}
+	kerberosMgr := kerberos.NewManager(kerberosBaseDir)
 
 	// 初始化 Service
 	authSvc := auth.NewService(userRepo, jwtSvc)
@@ -130,7 +139,7 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	aclHandler := handler.NewACLHandler(aclSvc)
 	userHandler := handler.NewUserHandler(userSvc)
 	auditLogHandler := audit.NewHandler(auditSvc)
-	monitorHandler := monitor.NewHandler(monitorSvc)
+	monitorHandler := monitor.NewHandler(monitorSvc, permissionSvc)
 	scramUserHandler := handler.NewScramUserHandler(scramSvc)
 	dashboardHandler := handler.NewDashboardHandler(dashboardSvc)
 	ticketHandler := handler.NewTicketHandler(ticketSvc)
@@ -150,13 +159,46 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 		c.Redirect(http.StatusFound, webBase)
 	})
 
-	// 健康检查
+	// 健康检查（REQ-E2：探测 DB 与 VM，返回组件级状态；总状态任一 down 即 degraded）
 	r.GET(webBase+"/health", func(c *gin.Context) {
-		c.JSON(200, gin.H{
-			"status":  "ok",
-			"message": "Kafka Management Platform is running",
+		dbStatus := "up"
+		sqlDB, err := db.DB()
+		if err != nil {
+			dbStatus = "down"
+		} else {
+			pingCtx, cancel := context.WithTimeout(c.Request.Context(), time.Second)
+			defer cancel()
+			if err := sqlDB.PingContext(pingCtx); err != nil {
+				dbStatus = "down"
+			}
+		}
+
+		vmStatus := "disabled"
+		if vmClient != nil && vmClient.IsEnabled() {
+			vmStatus = "up"
+			probeCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+			defer cancel()
+			if err := vmClient.HealthCheck(probeCtx); err != nil {
+				vmStatus = "down"
+			}
+		}
+
+		status := "ok"
+		if dbStatus == "down" || vmStatus == "down" {
+			status = "degraded"
+		}
+		code := http.StatusOK
+		if dbStatus == "down" {
+			code = http.StatusServiceUnavailable
+		}
+		c.JSON(code, gin.H{
+			"status":     status,
+			"components": gin.H{"db": dbStatus, "vm": vmStatus},
 		})
 	})
+
+	// 平台自指标暴露（Task 12.2 / REQ-E1）：与 /health 同级、不受登录态限制，便于 VM/Prometheus 抓取
+	r.GET(webBase+"/metrics", platformmetrics.RenderHandlerFunc())
 
 	// 系统配置（公开接口，无需认证）
 	r.GET(webBase+"/api/v1/system/config", func(c *gin.Context) {
@@ -313,10 +355,8 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 				metrics.GET("/consumer-groups/:id", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.GetConsumerGroupLags)
 				// 单个消费者组详情
 				metrics.GET("/consumer-group/:id", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.GetConsumerGroupInfo)
-				// 历史指标（代理 VictoriaMetrics 查询，需集群权限）
-				metrics.GET("/history", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.GetMetricsHistory)
-				// 批量查询指标（去重 + 缓存，减少 VM 请求）
-				metrics.POST("/batch-query", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.BatchQueryMetrics)
+				// 批量查询指标（白名单 key + 服务端 PromQL 生成；:id 使集群权限守卫与 topic 权限校验生效）
+				metrics.POST("/batch-query/:id", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.BatchQueryMetrics)
 			}
 
 			// 审计日志路由（仅管理员可见）

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,10 +78,39 @@ func NewJMXClient(url string) *JMXClient {
 	}
 }
 
+// ValidateJMXExporterURL 校验 JMX Exporter URL（Task 15.2 / REQ-B4）。
+// 仅接受 http/https scheme、必须带 host，拒绝其他 scheme（file/gopher/jmx:// 等）防 SSRF。
+func ValidateJMXExporterURL(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("jmx exporter url is empty")
+	}
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid jmx exporter url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("unsupported jmx exporter url scheme %q (only http/https allowed)", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("jmx exporter url missing host")
+	}
+	return nil
+}
+
+// sanitizeJMXURL 去除 URL 中的 userinfo 凭据，用于错误与日志输出（Task 15.2）。
+func sanitizeJMXURL(raw string) string {
+	u, err := neturl.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
+}
+
 // FetchMetrics 获取所有指标
 func (c *JMXClient) FetchMetrics(ctx context.Context) ([]JMXMetric, error) {
-	if c.baseURL == "" {
-		return nil, fmt.Errorf("jmx exporter url is empty")
+	if err := ValidateJMXExporterURL(c.baseURL); err != nil {
+		return nil, err
 	}
 
 	// 确保 URL 以 /metrics 结尾
@@ -165,7 +196,7 @@ func (m *MultiJMXClient) FetchAllBrokerMetrics(ctx context.Context) ([]BrokerMet
 			metrics, err := client.GetBrokerMetrics(ctx)
 			if err != nil {
 				mu.Lock()
-				errors = append(errors, fmt.Errorf("broker %d (%s): %w", index, jmxURL, err))
+				errors = append(errors, fmt.Errorf("broker %d (%s): %w", index, sanitizeJMXURL(jmxURL), err))
 				mu.Unlock()
 				return
 			}
@@ -329,7 +360,15 @@ func parseLabels(labelsStr string) map[string]string {
 	return labels
 }
 
-// GetBrokerMetrics 获取 Broker 关键指标汇总
+// GetBrokerMetrics 获取 Broker 关键指标汇总。
+//
+// 聚合语义以 internal/collector/mappings.go 的指标分类为准（REQ-C1）：
+//   - counter/_total 类（dualNameMappings/brokerTopicMappings 中带 _total 的流量与
+//     请求计数，及 ISR 增缩等 rate 源）：JMX Exporter 对 BrokerTopicMetrics 按 topic
+//     输出多条序列，跨序列求和得到 Broker 级总量；
+//   - gauge 类（副本/Controller/请求队列/JVM，含 area/pool/gc 标签序列）：不做跨序列
+//     求和（gauge 求和会改变语义），按序列 label 排序后取第一条，保证多序列时结果
+//     确定（此前取 map 遍历首条，结果随 map 顺序随机）。
 func (c *JMXClient) GetBrokerMetrics(ctx context.Context) (*BrokerMetrics, error) {
 	metrics, err := c.FetchMetrics(ctx)
 	if err != nil {
@@ -337,67 +376,107 @@ func (c *JMXClient) GetBrokerMetrics(ctx context.Context) (*BrokerMetrics, error
 	}
 
 	result := &BrokerMetrics{}
-	metricMap := make(map[string]map[string]float64) // name -> labels_hash -> value
-
+	metricMap := make(map[string][]JMXMetric) // name -> 同名全部序列（保持采集顺序）
 	for _, m := range metrics {
-		if _, ok := metricMap[m.Name]; !ok {
-			metricMap[m.Name] = make(map[string]float64)
-		}
-		// 简化处理：只取第一个匹配的值
-		if len(metricMap[m.Name]) == 0 {
-			metricMap[m.Name][""] = m.Value
-		}
+		metricMap[m.Name] = append(metricMap[m.Name], m)
 	}
 
-	// 解析关键指标
-	// 吞吐量 - JMX Exporter 使用小写 + _total 后缀
-	result.MessagesInPerSec = findMetricValue(metricMap, "kafka_server_brokertopicmetrics_messagesin_total", "kafka_server_BrokerTopicMetrics_MessagesInPersec")
-	result.BytesInPerSec = findMetricValue(metricMap, "kafka_server_brokertopicmetrics_bytesin_total", "kafka_server_BrokerTopicMetrics_BytesInPersec")
-	result.BytesOutPerSec = findMetricValue(metricMap, "kafka_server_brokertopicmetrics_bytesout_total", "kafka_server_BrokerTopicMetrics_BytesOutPersec")
+	// 吞吐量：counter/_total 类 rate 源，按 topic 多序列求和
+	result.MessagesInPerSec = sumMetricSamples(lookupMetricSamples(metricMap,
+		"kafka_server_brokertopicmetrics_messagesin_total", "kafka_server_BrokerTopicMetrics_MessagesInPersec"))
+	result.BytesInPerSec = sumMetricSamples(lookupMetricSamples(metricMap,
+		"kafka_server_brokertopicmetrics_bytesin_total", "kafka_server_BrokerTopicMetrics_BytesInPersec"))
+	result.BytesOutPerSec = sumMetricSamples(lookupMetricSamples(metricMap,
+		"kafka_server_brokertopicmetrics_bytesout_total", "kafka_server_BrokerTopicMetrics_BytesOutPersec"))
 
-	// 副本状态
-	result.UnderReplicatedPartitions = findMetricValue(metricMap, "kafka_server_replicamanager_underreplicatedpartitions", "kafka_server_ReplicaManager_UnderReplicatedPartitions")
-	result.ISRShrinksPerSec = findMetricValue(metricMap, "kafka_server_replicamanager_isrshrinkspersec", "kafka_server_ReplicaManager_IsrShrinksPerSec")
-	result.ISRExpandsPerSec = findMetricValue(metricMap, "kafka_server_replicamanager_isrexpandspersec", "kafka_server_ReplicaManager_IsrExpandsPerSec")
+	// 副本状态：UnderReplicatedPartitions 为 gauge（dualNameMappings 无 _total）；
+	// ISR 增缩 rate 源对应的 counter（*_total）在 mappings.go brokerTopicMappings 中分类为计数，rate 源同样求和
+	result.UnderReplicatedPartitions = gaugeMetricSample(lookupMetricSamples(metricMap,
+		"kafka_server_replicamanager_underreplicatedpartitions", "kafka_server_ReplicaManager_UnderReplicatedPartitions"))
+	result.ISRShrinksPerSec = sumMetricSamples(lookupMetricSamples(metricMap,
+		"kafka_server_replicamanager_isrshrinkspersec", "kafka_server_ReplicaManager_IsrShrinksPerSec"))
+	result.ISRExpandsPerSec = sumMetricSamples(lookupMetricSamples(metricMap,
+		"kafka_server_replicamanager_isrexpandspersec", "kafka_server_ReplicaManager_IsrExpandsPerSec"))
 
-	// Controller
-	result.ActiveControllerCount = findMetricValue(metricMap, "kafka_controller_kafkacontroller_activecontrollercount", "kafka_controller_KafkaController_ActiveControllerCount")
-	result.OfflinePartitionsCount = findMetricValue(metricMap, "kafka_controller_kafkacontroller_offlinepartitionscount", "kafka_controller_KafkaController_OfflinePartitionsCount")
+	// Controller：gauge（集群只有一个 Active Controller）
+	result.ActiveControllerCount = gaugeMetricSample(lookupMetricSamples(metricMap,
+		"kafka_controller_kafkacontroller_activecontrollercount", "kafka_controller_KafkaController_ActiveControllerCount"))
+	result.OfflinePartitionsCount = gaugeMetricSample(lookupMetricSamples(metricMap,
+		"kafka_controller_kafkacontroller_offlinepartitionscount", "kafka_controller_KafkaController_OfflinePartitionsCount"))
 
-	// 请求
-	result.TotalProduceRequestsPerSec = findMetricValue(metricMap, "kafka_server_brokertopicmetrics_totalproducerequests_total", "kafka_server_BrokerTopicMetrics_TotalProduceRequestsPersec")
-	result.TotalFetchRequestsPerSec = findMetricValue(metricMap, "kafka_server_brokertopicmetrics_totalfetchrequests_total", "kafka_server_BrokerTopicMetrics_TotalFetchRequestsPersec")
-	result.RequestQueueSize = findMetricValue(metricMap, "kafka_network_requestchannel_requestqueuesize", "kafka_network_RequestChannel_RequestQueueSize")
+	// 请求：_total 计数求和；RequestQueueSize 为 gauge（directMappings）
+	result.TotalProduceRequestsPerSec = sumMetricSamples(lookupMetricSamples(metricMap,
+		"kafka_server_brokertopicmetrics_totalproducerequests_total", "kafka_server_BrokerTopicMetrics_TotalProduceRequestsPersec"))
+	result.TotalFetchRequestsPerSec = sumMetricSamples(lookupMetricSamples(metricMap,
+		"kafka_server_brokertopicmetrics_totalfetchrequests_total", "kafka_server_BrokerTopicMetrics_TotalFetchRequestsPersec"))
+	result.RequestQueueSize = gaugeMetricSample(lookupMetricSamples(metricMap,
+		"kafka_network_requestchannel_requestqueuesize", "kafka_network_RequestChannel_RequestQueueSize"))
 
-	// JVM
-	result.HeapMemoryUsed = getFirstValue(metricMap, "jvm_memory_bytes_used")
-	result.HeapMemoryMax = getFirstValue(metricMap, "jvm_memory_bytes_max")
-	result.GCTimeSeconds = getFirstValue(metricMap, "jvm_gc_collection_seconds_sum")
-	result.GCCount = getFirstValue(metricMap, "jvm_gc_collection_seconds_count")
+	// JVM：area/pool/gc 标签多序列，gauge 语义保留取值（mappings.go gc/pool 为独立标签
+	// 分类，非 counter 类），排序后取首条消除 map 顺序不确定性
+	result.HeapMemoryUsed = gaugeMetricSample(lookupMetricSamples(metricMap, "jvm_memory_bytes_used"))
+	result.HeapMemoryMax = gaugeMetricSample(lookupMetricSamples(metricMap, "jvm_memory_bytes_max"))
+	result.GCTimeSeconds = gaugeMetricSample(lookupMetricSamples(metricMap, "jvm_gc_collection_seconds_sum"))
+	result.GCCount = gaugeMetricSample(lookupMetricSamples(metricMap, "jvm_gc_collection_seconds_count"))
 
 	return result, nil
 }
 
-// findMetricValue 尝试多个指标名查找值
-func findMetricValue(metricMap map[string]map[string]float64, names ...string) float64 {
+// lookupMetricSamples 返回候选指标名（按优先级）中第一个存在序列的全部样本。
+// 双名称兼容（mappings.go dualNameMappings 新旧名）：新旧名同时存在时只取优先级
+// 最高的名字，避免同名指标被重复计算。
+func lookupMetricSamples(metricMap map[string][]JMXMetric, names ...string) []JMXMetric {
 	for _, name := range names {
-		if v, ok := metricMap[name]; ok {
-			for _, val := range v {
-				return val
-			}
+		if samples, ok := metricMap[name]; ok && len(samples) > 0 {
+			return samples
 		}
 	}
-	return 0
+	return nil
 }
 
-// getFirstValue 获取第一个值
-func getFirstValue(metricMap map[string]map[string]float64, name string) float64 {
-	if v, ok := metricMap[name]; ok {
-		for _, val := range v {
-			return val
-		}
+// sumMetricSamples 对同一指标名的全部序列求和（浮点累加）。
+// 用于 counter/_total 类指标：JMX Exporter 按 topic 等标签输出多条序列，
+// Broker 级总量等于各序列之和。
+func sumMetricSamples(samples []JMXMetric) float64 {
+	var total float64
+	for _, s := range samples {
+		total += s.Value
 	}
-	return 0
+	return total
+}
+
+// gaugeMetricSample 返回 gauge 类指标在多序列下的确定值：
+// 按序列 label（key=value 升序拼接）排序后取第一条。
+// 此前实现取 map 遍历到的第一条，多序列时结果随 map 顺序随机；
+// 排序后消除不确定性，但不做跨序列求和（gauge 求和会改变语义）。
+func gaugeMetricSample(samples []JMXMetric) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	sorted := make([]JMXMetric, len(samples))
+	copy(sorted, samples)
+	sort.Slice(sorted, func(i, j int) bool {
+		return formatSampleLabels(sorted[i].Labels) < formatSampleLabels(sorted[j].Labels)
+	})
+	return sorted[0].Value
+}
+
+// formatSampleLabels 将序列 labels 规范化为确定性字符串（key=value 按 key 升序拼接），
+// 用于 gauge 序列的排序比较。
+func formatSampleLabels(labels map[string]string) string {
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(labels[k])
+		b.WriteByte(';')
+	}
+	return b.String()
 }
 
 // BrokerRawMetrics 单个 Broker 的原始 JMX 指标集合
@@ -453,8 +532,8 @@ func (m *MultiJMXClient) FetchAllBrokerRawMetrics(ctx context.Context) ([]Broker
 
 // HealthCheck 检查 JMX Exporter 是否可用
 func (c *JMXClient) HealthCheck(ctx context.Context) error {
-	if c.baseURL == "" {
-		return fmt.Errorf("jmx exporter url not configured")
+	if err := ValidateJMXExporterURL(c.baseURL); err != nil {
+		return err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL, nil)

@@ -182,6 +182,10 @@ func NewAdminClientContext(ctx context.Context, cluster *models.Cluster, authCon
 	config.Net.DialTimeout = 10 * time.Second
 	config.Net.ReadTimeout = 15 * time.Second
 	config.Net.WriteTimeout = 15 * time.Second
+	// 启用 TCP keepalive（sarama 默认 0=关闭）：清理半开连接（对端掉电/丢 RST 后永不释放）。
+	// 注意：TCP keepalive 不计入 broker 的 connections.max.idle.ms 计时，
+	// 拦不住 broker 对低活跃连接的空闲回收——那由 KeepAliveBrokers + 同步层重试兜底
+	config.Net.KeepAlive = 60 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
 		config.Metadata.Timeout = time.Until(deadline)
 		if config.Metadata.Timeout <= 0 {
@@ -296,6 +300,26 @@ func (c *AdminClient) TestConnection() error {
 		return fmt.Errorf("connection test failed: %w", err)
 	}
 	return nil
+}
+
+// KeepAliveBrokers 对客户端已知的每个 broker 各发送一个 ApiVersions 请求：
+//  1. 重置 broker 端 connections.max.idle.ms（默认 600000=10min）空闲计时，防止
+//     长期不被业务请求触到的连接被 broker 回收（下次使用时报 EOF/broken pipe）；
+//  2. 顺带探活——对已失效的连接 Close 掉，让下次使用时重建新连接。
+//
+// 选 ApiVersions 而非元数据请求：响应只有 API 版本列表（几十字节级），无副作用。
+// 常驻客户端（连接池复用）每轮同步前调用一次；短生命周期客户端无需调用。
+func (c *AdminClient) KeepAliveBrokers() {
+	req := &sarama.ApiVersionsRequest{}
+	for _, broker := range c.client.Brokers() {
+		if err := broker.Open(c.config); err != nil && err != sarama.ErrAlreadyConnected {
+			continue
+		}
+		if _, err := broker.ApiVersions(req); err != nil {
+			// 连接失效：关闭它，下次 broker.Open 会重新建连
+			_ = broker.Close()
+		}
+	}
 }
 
 // ListTopics 列出所有 Topic
@@ -574,6 +598,17 @@ func (c *AdminClient) GetTopicPartitionDetails() ([]TopicPartitionInfo, error) {
 	return result, nil
 }
 
+// totalOffsetFetchError 全部分区 offset 拉取均失败时的错误（2026-12-11 修复）。
+// 此前静默返回空 map + nil error：上层「失败分区跳过序列」语义会把整轮
+// end-offset/lag 系列静默丢弃，采集侧无从判断是连接故障还是无数据。
+// 有任一分区成功（部分成功）时返回 nil，上层按分区粒度跳过失败分区。
+func totalOffsetFetchError(requested, succeeded int) error {
+	if requested == 0 || succeeded > 0 {
+		return nil
+	}
+	return fmt.Errorf("all %d partition offset fetches failed (connection or metadata error)", requested)
+}
+
 // GetTopicPartitionOffsets 获取 Topic 分区的 LogEndOffset
 // 使用 sarama.Client 的 GetOffset 方法获取
 func (c *AdminClient) GetTopicPartitionOffsets(topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
@@ -583,6 +618,7 @@ func (c *AdminClient) GetTopicPartitionOffsets(topicPartitions map[string][]int3
 // GetTopicPartitionOffsetsContext 获取分区末尾 offset，并在取消时停止后续分区查询。
 func (c *AdminClient) GetTopicPartitionOffsetsContext(ctx context.Context, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
 	result := make(map[string]map[int32]int64)
+	requested, succeeded := 0, 0
 
 	for topic, partitions := range topicPartitions {
 		if err := ctx.Err(); err != nil {
@@ -598,6 +634,7 @@ func (c *AdminClient) GetTopicPartitionOffsetsContext(ctx context.Context, topic
 			// 使用 sarama.Client 的 GetOffset 方法获取最新 offset
 			// sarama.OffsetNewest = -1 表示获取最新的 offset
 			offset, err := c.client.GetOffset(topic, partition, sarama.OffsetNewest)
+			requested++
 			if err != nil {
 				if ctx.Err() != nil {
 					return result, ctx.Err()
@@ -605,7 +642,12 @@ func (c *AdminClient) GetTopicPartitionOffsetsContext(ctx context.Context, topic
 				continue
 			}
 			result[topic][partition] = offset
+			succeeded++
 		}
+	}
+
+	if err := totalOffsetFetchError(requested, succeeded); err != nil {
+		return result, err
 	}
 
 	return result, nil
@@ -620,6 +662,7 @@ func (c *AdminClient) GetTopicPartitionStartOffsets(topicPartitions map[string][
 // GetTopicPartitionStartOffsetsContext 获取分区起始 offset，并在取消时停止后续分区查询。
 func (c *AdminClient) GetTopicPartitionStartOffsetsContext(ctx context.Context, topicPartitions map[string][]int32) (map[string]map[int32]int64, error) {
 	result := make(map[string]map[int32]int64)
+	requested, succeeded := 0, 0
 
 	for topic, partitions := range topicPartitions {
 		if err := ctx.Err(); err != nil {
@@ -634,15 +677,21 @@ func (c *AdminClient) GetTopicPartitionStartOffsetsContext(ctx context.Context, 
 			}
 			// sarama.OffsetOldest = -2 表示获取最旧的 offset
 			offset, err := c.client.GetOffset(topic, partition, sarama.OffsetOldest)
+			requested++
 			if err != nil {
 				if ctx.Err() != nil {
 					return result, ctx.Err()
 				}
-				fmt.Printf("[WARN] Failed to get start offset for topic=%s partition=%d: %v\n", topic, partition, err)
+				logger.Warn("Failed to get start offset", "topic", topic, "partition", partition, "error", err)
 				continue
 			}
 			result[topic][partition] = offset
+			succeeded++
 		}
+	}
+
+	if err := totalOffsetFetchError(requested, succeeded); err != nil {
+		return result, err
 	}
 
 	return result, nil

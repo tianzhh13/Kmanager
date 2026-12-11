@@ -241,30 +241,13 @@ func (s *Service) ListACLs(ctx context.Context, req *ListACLsRequest) (*ListACLs
 	var total int64
 	var err error
 
-	// 根据过滤条件选择不同的查询方法
-	if req.ResourceName != "" {
-		acls, total, err = s.aclRepo.FilterByTopic(ctx, req.ClusterID, req.ResourceName, req.Offset, req.Limit)
-	} else if req.Principal != "" {
-		acls, total, err = s.aclRepo.FilterByPrincipal(ctx, req.ClusterID, req.Principal, req.Offset, req.Limit)
-	} else {
-		acls, total, err = s.aclRepo.List(ctx, req.ClusterID, req.Offset, req.Limit)
-	}
+	// 所有筛选条件在数据库层组合，确保分页和总数与资源类型/名称/Principal一致。
+	resourceType := strings.ToLower(req.ResourceType)
+	acls, total, err = s.aclRepo.Filter(ctx, req.ClusterID, resourceType, req.ResourceName, req.Principal, req.Offset, req.Limit)
 
 	if err != nil {
 		logger.Error("ListACLs: error", "error", err)
 		return nil, err
-	}
-
-	// 如果有 resourceType 过滤，在内存中过滤
-	if req.ResourceType != "" {
-		filtered := make([]*models.ACL, 0)
-		for _, acl := range acls {
-			if string(acl.ResourceType) == req.ResourceType {
-				filtered = append(filtered, acl)
-			}
-		}
-		acls = filtered
-		total = int64(len(filtered))
 	}
 
 	logger.Info("ListACLs: found", "count", len(acls))
@@ -463,8 +446,9 @@ func (s *Service) SyncACLs(ctx context.Context, clusterID int64) error {
 	// 构建 ACL 映射
 	dbACLMap := make(map[string]*models.ACL)
 	for _, acl := range dbACLs {
-		key := fmt.Sprintf("%s-%s-%s-%s-%s-%s",
-			acl.ResourceType, acl.ResourceName, acl.Principal, acl.Host, acl.Operation, acl.PermissionType)
+		key := fmt.Sprintf("%s-%s-%s-%s-%s-%s-%s",
+			acl.ResourceType, acl.ResourceName, acl.ResourcePattern, acl.Principal, acl.Host, acl.Operation, acl.PermissionType)
+
 		dbACLMap[key] = acl
 	}
 
@@ -473,9 +457,10 @@ func (s *Service) SyncACLs(ctx context.Context, clusterID int64) error {
 	for _, resourceACL := range kafkaACLs {
 		logger.Info("SyncACLs: processing resource", "type", resourceACL.ResourceType, "name", resourceACL.ResourceName, "pattern", resourceACL.ResourcePatternType)
 		for _, acl := range resourceACL.Acls {
-			key := fmt.Sprintf("%s-%s-%s-%s-%s-%s",
+			key := fmt.Sprintf("%s-%s-%s-%s-%s-%s-%s",
 				ConvertResourceTypeFromSarama(resourceACL.ResourceType),
 				resourceACL.ResourceName,
+				ConvertPatternTypeFromSarama(resourceACL.ResourcePatternType),
 				acl.Principal,
 				acl.Host,
 				ConvertOperationFromSarama(acl.Operation),
