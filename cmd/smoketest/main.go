@@ -1,8 +1,8 @@
 //go:build smoke
 
 // 临时冒烟验证（Task 14.1 / Phase 2 集成演练）：
-//  1. 真实 router.Setup —— /kmanager/health 组件探测（DB down、VM down → degraded/503）、
-//     /kmanager/metrics 自指标暴露（REQ-E2）。
+//  1. 真实 router.Setup —— /health 组件探测（DB down、VM down → degraded/503）、
+//     /metrics 自指标暴露（REQ-E2）。
 //  2. monitor.Handler.BatchQueryMetrics —— 假 VM（httptest）驱动：
 //     去重（REQ-A1）/ 缓存命中不二次打上游（REQ-A2）/ 错误不入缓存（REQ-A3）/
 //     topic 权限 fail-closed（REQ-B5）/ 未注册 key 拒绝（REQ-B1）。
@@ -68,17 +68,17 @@ func main() {
 
 	r := router.Setup(cfg, db)
 
-	for _, p := range []string{"/kmanager/health", "/kmanager/nope"} {
+	for _, p := range []string{"/health", "/nope"} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest("GET", p, nil))
 	}
 
 	w := httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest("GET", "/kmanager/health", nil))
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/health", nil))
 	fmt.Printf("[P1] HEALTH status=%d body=%s\n", w.Code, w.Body.String())
 
 	w = httptest.NewRecorder()
-	r.ServeHTTP(w, httptest.NewRequest("GET", "/kmanager/metrics", nil))
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
 	fmt.Printf("[P1] METRICS status=%d ctype=%s\n", w.Code, w.Header().Get("Content-Type"))
 	for _, line := range strings.Split(w.Body.String(), "\n") {
 		if strings.HasPrefix(line, "kmanager_http_requests_total") {
@@ -189,7 +189,7 @@ func main() {
 	results = res["results"].(map[string]interface{})
 	fmt.Printf("[P2] partial: g=%v h.status=%v\n", results["g"], statusOf(results["h"]))
 
-	fmt.Printf("[P2] selfmetrics: /kmanager/metrics 暴露的 http 计数行数=%d (expect >0)\n", countMetricLines())
+	fmt.Printf("[P2] selfmetrics: /metrics 暴露的 http 计数行数=%d (expect >0)\n", countMetricLines())
 
 	fmt.Println("SMOKE DONE")
 }

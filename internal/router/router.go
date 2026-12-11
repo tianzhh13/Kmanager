@@ -3,7 +3,6 @@ package router
 import (
 	"context"
 	"net/http"
-	"path"
 	"strings"
 	"time"
 
@@ -150,17 +149,8 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	clusterPermissionMiddleware := middleware.NewClusterPermissionMiddleware(permissionSvc)
 	auditMiddleware := middleware.NewAuditMiddleware(auditSvc) // 审计中间件
 
-	// webBase 是统一运维平台纳管要求的应用路径前缀。
-	// 页面、API、静态资源全部挂在该前缀下，保证 http://{IP}:{PORT}/kmanager 可访问。
-	const webBase = "/kmanager"
-
-	// 根路径重定向到带前缀的入口，避免裸访问 404
-	r.GET("/", func(c *gin.Context) {
-		c.Redirect(http.StatusFound, webBase)
-	})
-
 	// 健康检查（REQ-E2：探测 DB 与 VM，返回组件级状态；总状态任一 down 即 degraded）
-	r.GET(webBase+"/health", func(c *gin.Context) {
+	r.GET("/health", func(c *gin.Context) {
 		dbStatus := "up"
 		sqlDB, err := db.DB()
 		if err != nil {
@@ -198,17 +188,17 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	})
 
 	// 平台自指标暴露（Task 12.2 / REQ-E1）：与 /health 同级、不受登录态限制，便于 VM/Prometheus 抓取
-	r.GET(webBase+"/metrics", platformmetrics.RenderHandlerFunc())
+	r.GET("/metrics", platformmetrics.RenderHandlerFunc())
 
 	// 系统配置（公开接口，无需认证）
-	r.GET(webBase+"/api/v1/system/config", func(c *gin.Context) {
+	r.GET("/api/v1/system/config", func(c *gin.Context) {
 		c.JSON(200, gin.H{
 			"idle_timeout": cfg.Session.IdleTimeout, // 无操作自动登出时间（分钟）
 		})
 	})
 
 	// API v1 路由组
-	v1 := r.Group(webBase + "/api/v1")
+	v1 := r.Group("/api/v1")
 	{
 		// 认证路由（无需认证，但需要限流）
 		authGroup := v1.Group("/auth")
@@ -400,43 +390,37 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	// 配置前端构建产物的目录路径
 	frontendDistPath := "./frontend/dist"
 
-	// 静态资源目录（JS、CSS 等）—— 同样挂在前缀下，与前端 vite base 对齐
-	r.Static(webBase+"/assets", frontendDistPath+"/assets")
+	// 静态资源目录（JS、CSS 等）
+	r.Static("/assets", frontendDistPath+"/assets")
 
 	// 其他静态资源文件
-	r.StaticFile(webBase+"/vite.svg", frontendDistPath+"/vite.svg")
+	r.StaticFile("/vite.svg", frontendDistPath+"/vite.svg")
 
 	// 应用入口，直接返回 index.html
-	r.GET(webBase, func(c *gin.Context) {
+	r.GET("/", func(c *gin.Context) {
 		c.File(frontendDistPath + "/index.html")
 	})
 
-	// SPA fallback - 带前缀的非 API 路由返回 index.html
-	// 这支持前端路由（如 /clusters, /topics 等）在刷新时能正常工作
+	// SPA fallback - 非 API 路由返回 index.html（支持前端路由刷新）
 	r.NoRoute(func(c *gin.Context) {
 		reqPath := c.Request.URL.Path
-		// API 请求（带前缀或根 /api）未命中路由 → 404 JSON
-		if strings.HasPrefix(reqPath, webBase+"/api") || strings.HasPrefix(reqPath, "/api") {
+		// API 请求未命中路由 → 404 JSON
+		if strings.HasPrefix(reqPath, "/api") {
 			c.JSON(404, gin.H{
 				"code":    404,
 				"message": "API endpoint not found",
 			})
 			return
 		}
-		// 带前缀的请求：有文件扩展名视为静态资源 → 404；否则返回 index.html（SPA 路由）
-		if strings.HasPrefix(reqPath, webBase+"/") || reqPath == webBase {
-			if path.Ext(reqPath) != "" {
-				c.JSON(404, gin.H{
-					"code":    404,
-					"message": "resource not found",
-				})
-				return
-			}
-			c.File(frontendDistPath + "/index.html")
+		// 有文件扩展名视为静态资源请求 → 404，避免不存在的静态资源返回 index.html
+		if strings.Contains(reqPath, ".") {
+			c.JSON(404, gin.H{
+				"code":    404,
+				"message": "resource not found",
+			})
 			return
 		}
-		// 其它根路径请求重定向到入口
-		c.Redirect(http.StatusFound, webBase)
+		c.File(frontendDistPath + "/index.html")
 	})
 
 	return r
