@@ -23,7 +23,7 @@ type LagProvider interface {
 }
 
 // Service 消费组管理服务
-// 实时数据（成员/分配/offset）直连 Kafka 查询；时间线数据（提交时间/最后活跃/重平衡历史）来自采集器维护的活动表
+// 实时数据（成员/分配/offset）直连 Kafka 查询；时间线数据（提交时间/最后采集时间/重平衡历史）来自采集器维护的活动表
 type Service struct {
 	clusterRepo     repository.ClusterRepository
 	activityRepo    repository.ConsumerGroupRepository
@@ -94,7 +94,7 @@ type ConsumerGroupDetail struct {
 
 	// 时间线（来自采集器活动表；无记录时为零值）
 	LastOffsetUpdateAt *time.Time `json:"last_offset_update_at"` // 最后提交偏移时间
-	LastSeenAt         *time.Time `json:"last_seen_at"`          // 最后活跃时间
+	LastSeenAt         *time.Time `json:"last_seen_at"`          // 最后采集时间
 	FirstSeenAt        *time.Time `json:"first_seen_at"`         // 首次观测时间
 	LastRebalanceAt    *time.Time `json:"last_rebalance_at"`     // 最后重平衡时间
 	RebalanceCount     int64      `json:"rebalance_count"`       // 累计重平衡次数
@@ -152,7 +152,7 @@ type StaleGroupInfo struct {
 	FirstSeenAt        *time.Time `json:"first_seen_at"`
 	LastSeenAt         *time.Time `json:"last_seen_at"`
 	LastOffsetUpdateAt *time.Time `json:"last_offset_update_at"`
-	IdleDays           float64    `json:"idle_days"` // 距最后活跃天数
+	IdleDays           float64    `json:"idle_days"` // 距最后提交活跃天数
 }
 
 // isStaticMember 判断是否 KIP-345 静态成员

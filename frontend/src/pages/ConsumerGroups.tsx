@@ -338,7 +338,7 @@ const ConsumerGroups: React.FC = () => {
             <div>静态成员</div>
             <div>Total Lag</div>
             <div>最后提交 Offset</div>
-            <div>最后活跃</div>
+            <div>最后采集时间</div>
             <div>重平衡（1h / 累计）</div>
             <div>操作</div>
           </div>
@@ -419,7 +419,7 @@ const ConsumerGroups: React.FC = () => {
                   <div style={{ fontSize: 13, fontWeight: 600, marginTop: 2 }}>{formatTime(detail.last_offset_update_at)}</div>
                 </div>
                 <div style={{ background: 'var(--brand-soft)', borderRadius: 10, padding: '10px 14px' }}>
-                  <div style={{ fontSize: 11, color: 'var(--text-3)' }}>最后活跃</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-3)' }}>最后采集时间</div>
                   <div style={{ fontSize: 13, fontWeight: 600, marginTop: 2 }}>{formatTime(detail.last_seen_at)}</div>
                 </div>
                 <div style={{ background: 'var(--brand-soft)', borderRadius: 10, padding: '10px 14px' }}>
@@ -566,7 +566,7 @@ const ConsumerGroups: React.FC = () => {
                   <th>消费组</th>
                   <th style={{ width: 110 }}>闲置天数</th>
                   <th>最后提交</th>
-                  <th>最后活跃</th>
+                  <th>最后采集时间</th>
                   <th style={{ width: 80 }}>操作</th>
                 </tr>
               </thead>

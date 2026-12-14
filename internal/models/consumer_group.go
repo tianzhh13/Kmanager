@@ -28,7 +28,7 @@ const (
 // ConsumerGroupActivity 消费组活动记录。
 // 由采集器（collector）每轮与 Kafka 对账后增量维护：
 //   - last_offset_update_at：最近一次观测到已提交 offset 推进的时间（采集粒度 30s，近似“最后提交时间”）
-//   - last_seen_at：最近一次在该集群观测到该组的时间（最后活跃 / 组是否还存在于集群）
+//   - last_seen_at：最近一次在该集群观测到该组的时间（最后采集时间 / 组是否还存在于集群）
 //   - rebalance_count / last_rebalance_at：累计观测到的重平衡次数与最近一次时间
 //
 // 用于识别僵尸组（Empty 且长期无提交）、重平衡风暴（短时间重平衡次数高）、以及给清理提供依据。
