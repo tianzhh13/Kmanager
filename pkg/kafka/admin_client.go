@@ -158,9 +158,18 @@ func (d *resolvingDialer) finishInitialization(err error) {
 
 // AdminClient Kafka Admin 客户端封装
 type AdminClient struct {
-	admin  sarama.ClusterAdmin
-	client sarama.Client // 保存 Client 用于获取 offset
-	config *sarama.Config
+	admin   sarama.ClusterAdmin
+	client  sarama.Client // 保存 Client 用于获取 offset
+	config  *sarama.Config
+	brokers []string // 解析后的 bootstrap 地址（供磁盘容量专用 client 复用）
+
+	// 磁盘容量专用 client（懒加载）：sarama sendInternal 有本地版本闸门
+	//（conf.Version 必须 >= 请求 requiredVersion，否则本地返回 ErrUnsupportedVersion，
+	// 请求根本不上线）。全局 config 固定 V2_8_0_0 不能动（影响所有集群所有 API），
+	// 故 DescribeLogDirs v4 走独立的 V3_3_0_0 client，认证/dialer 与主 client 同源。
+	logDirsMu     sync.Mutex
+	logDirsClient sarama.Client
+	logDirsConfig *sarama.Config
 }
 
 // NewAdminClient 创建 Kafka Admin 客户端
@@ -288,7 +297,7 @@ func NewAdminClientContext(ctx context.Context, cluster *models.Cluster, authCon
 		return nil, err
 	}
 
-	return &AdminClient{admin: admin, client: client, config: config}, nil
+	return &AdminClient{admin: admin, client: client, config: config, brokers: brokers}, nil
 }
 
 // TestConnection 测试 Kafka 集群连接
@@ -354,6 +363,13 @@ func (c *AdminClient) ListACLs(filter sarama.AclFilter) ([]sarama.ResourceAcls, 
 
 // Close 关闭客户端连接
 func (c *AdminClient) Close() error {
+	c.logDirsMu.Lock()
+	if c.logDirsClient != nil {
+		_ = c.logDirsClient.Close()
+		c.logDirsClient = nil
+		c.logDirsConfig = nil
+	}
+	c.logDirsMu.Unlock()
 	return c.admin.Close()
 }
 
