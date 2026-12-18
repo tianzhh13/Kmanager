@@ -34,7 +34,6 @@ const routeBreadcrumb: Record<string, string> = {
   '/clusters/consumer-groups': '集群管理 - 消费组管理',
   '/topics': 'Topic 管理',
   '/acls': 'ACL 管理',
-  '/monitor': '监控中心',
   '/audit-logs': '审计日志',
   '/users': '用户管理',
   '/host-mappings': '主机映射',
