@@ -253,6 +253,46 @@ export function extractErrorRateRaw(response: VMQueryResponse | VMErrorResponse 
 }
 
 // ============================================================
+// 磁盘容量提取（方案 B，2026-12-18）：kafka_log_dir_* 带 broker_id+path
+// 双标签，多数据盘每盘一条序列，不能按 broker_id 单标签分组（会互相覆盖）
+// ============================================================
+
+export interface DiskSeries {
+  brokerId: string
+  path: string
+  series: RawSeries
+}
+
+/** V2：逐盘提取磁盘序列（保留 broker_id+path 双标签）；失败/空安全返回 [] */
+export function extractDiskSeriesRaw(response: VMQueryResponse | VMErrorResponse | undefined): DiskSeries[] {
+  if (!response || response.status !== 'success' || !response.data?.result) return []
+  return response.data.result.map(r => ({
+    brokerId: r.metric.broker_id || 'unknown',
+    path: r.metric.path || '',
+    series: {
+      times: r.values.map(v => v[0]),
+      values: r.values.map(v => parseFloat(v[1]) || 0),
+    },
+  }))
+}
+
+/** V2：逐盘提取即时值（每序列取最后一个点）；失败/空安全返回 [] */
+export function extractDiskInstantValues(response: VMQueryResponse | VMErrorResponse | undefined): Array<{ brokerId: string; path: string; value: number }> {
+  if (!response || response.status !== 'success' || !response.data?.result) return []
+  const out: Array<{ brokerId: string; path: string; value: number }> = []
+  response.data.result.forEach(r => {
+    const values = r.values
+    if (!values?.length) return
+    out.push({
+      brokerId: r.metric.broker_id || 'unknown',
+      path: r.metric.path || '',
+      value: parseFloat(values[values.length - 1][1]) || 0,
+    })
+  })
+  return out
+}
+
+// ============================================================
 // API
 // ============================================================
 

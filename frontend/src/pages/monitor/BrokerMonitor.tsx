@@ -18,6 +18,7 @@ import { buildTimeAxis, formatTimeLabel, amplifyStep, nearestIndexInSorted } fro
 import { useAsyncLoad } from '../../hooks/useAsyncLoad'
 import { useAutoRefresh } from '../../hooks/useAutoRefresh'
 import { StatCard, SectionTitle, LabelTag } from '../../components/bento'
+import BrokerDiskCapacity from './BrokerDiskCapacity'
 
 interface ClusterOption {
   cluster_id: number
@@ -575,13 +576,23 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
   //（整页图表被门控为空渲染时，页面无反馈——无法区分「JMX 未配置」与「数据加载失败」）。
   if (!jmxAvailable) {
     return (
-      <Alert
-        message="JMX Exporter 不可用"
-        description="Broker 监控依赖 JMX Exporter 指标。请在集群配置中设置 JMX Exporter URL 后重试；集群概览页同时会显示该告警。"
-        type="warning"
-        showIcon
-        style={{ marginBottom: 16 }}
-      />
+      <>
+        <Alert
+          message="JMX Exporter 不可用"
+          description="Broker 监控依赖 JMX Exporter 指标。请在集群配置中设置 JMX Exporter URL 后重试；集群概览页同时会显示该告警。"
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+        />
+        {/* 磁盘容量走 Admin 通道，不依赖 JMX，降级态照常展示 */}
+        <BrokerDiskCapacity
+          cluster={cluster}
+          active={activeTab === 'broker'}
+          timeRange={timeRange}
+          quickRange={quickRange}
+          customRange={customRange}
+        />
+      </>
     )
   }
   const chartItems = [
@@ -854,6 +865,16 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
           </div>
         </div>
       )}
+
+      {/* 磁盘容量（方案 B）：broker 列表后、图表区前；多数据盘逐盘展示，不依赖 JMX */}
+      <BrokerDiskCapacity
+        cluster={cluster}
+        active={activeTab === 'broker'}
+        timeRange={timeRange}
+        quickRange={quickRange}
+        customRange={customRange}
+        selectedBroker={selectedBroker}
+      />
 
       {/* JMX Unavailable Alert */}
       {!jmxAvailable && (

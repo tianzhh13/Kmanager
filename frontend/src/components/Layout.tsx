@@ -12,7 +12,8 @@ import {
 	  MenuUnfoldOutlined,
 	  SwapOutlined,
 	  KeyOutlined,
-	  FileDoneOutlined,
+  	  FileDoneOutlined,
+  	  SafetyCertificateOutlined,
 	} from '@ant-design/icons'
 import { useAppDispatch, useAppSelector } from '../store/hooks'
 import { logoutAsync } from '../store/slices/authSlice'
@@ -35,6 +36,7 @@ const routeBreadcrumb: Record<string, string> = {
   '/topics': 'Topic 管理',
   '/acls': 'ACL 管理',
   '/audit-logs': '审计日志',
+  '/inspections': '巡检报告',
   '/users': '用户管理',
   '/host-mappings': '主机映射',
   '/tickets': '工单中心',
@@ -77,6 +79,7 @@ const Layout: React.FC<LayoutProps> = ({ children }) => {
         { key: '/clusters/consumer-groups', label: '消费组管理' },
       ],
     },
+    ...((isSuperAdmin || isClusterAdmin) ? [{ key: '/inspections', icon: <SafetyCertificateOutlined />, label: '巡检报告' }] : []),
     ...((isSuperAdmin || isClusterAdmin) ? [{ key: '/audit-logs', icon: <AuditOutlined />, label: '审计日志' }] : []),
     ...(isSuperAdmin ? [{ key: '/users', icon: <TeamOutlined />, label: '用户管理' }] : []),
     ...(isSuperAdmin ? [{ key: '/host-mappings', icon: <SwapOutlined />, label: '主机映射' }] : []),

@@ -10,8 +10,8 @@ import (
 	"kafka-management-platform/internal/cache"
 	"kafka-management-platform/internal/config"
 	"kafka-management-platform/internal/handler"
-	"kafka-management-platform/internal/middleware"
 	platformmetrics "kafka-management-platform/internal/metrics"
+	"kafka-management-platform/internal/middleware"
 	"kafka-management-platform/internal/repository"
 	"kafka-management-platform/internal/service/acl"
 	"kafka-management-platform/internal/service/audit"
@@ -20,6 +20,7 @@ import (
 	"kafka-management-platform/internal/service/consumergroup"
 	"kafka-management-platform/internal/service/dashboard"
 	"kafka-management-platform/internal/service/hostmapping"
+	"kafka-management-platform/internal/service/inspection"
 	"kafka-management-platform/internal/service/message"
 	"kafka-management-platform/internal/service/monitor"
 	"kafka-management-platform/internal/service/scram"
@@ -118,6 +119,12 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	// 消费组管理（Lag 数据复用 monitor 服务）
 	consumerGroupActivityRepo := repository.NewConsumerGroupRepository(db)
 	consumerGroupSvc := consumergroup.NewService(clusterRepo, consumerGroupActivityRepo, monitorSvc, encryptionSvc, kerberosBaseDir)
+
+	// 定时巡检（P0，2026-12-18）：台账口径 + 17 项计分 + 否决分级，取数复用 monitor 服务
+	inspectionRepo := repository.NewInspectionRepository(db)
+	inspectionSvc := inspection.NewService(cfg, clusterRepo, inspectionRepo, monitorSvc)
+	inspectionHandler := inspection.NewHandler(inspectionSvc)
+	inspectionSvc.StartScheduler()
 
 	// 初始化 Token 黑名单缓存（内存 + 数据库双写）
 	memoryCache := cache.NewMemoryCache(24 * time.Hour)
@@ -392,6 +399,16 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 				hostMappings.POST("", permissionMiddleware.RequireSuperAdmin(), hostMappingHandler.Create)
 				hostMappings.PUT("/:id", permissionMiddleware.RequireSuperAdmin(), hostMappingHandler.Update)
 				hostMappings.DELETE("/:id", permissionMiddleware.RequireSuperAdmin(), hostMappingHandler.Delete)
+			}
+
+			// 巡检报告（读：已认证用户；手动触发：仅超管）
+			inspections := authenticated.Group("/inspections")
+			{
+				inspections.GET("", inspectionHandler.List)
+				inspections.GET("/:id", inspectionHandler.Detail)
+				inspections.GET("/:id/clusters/:clusterId", inspectionHandler.ClusterItems)
+				inspections.GET("/:id/export", inspectionHandler.Export)
+				inspections.POST("", permissionMiddleware.RequireSuperAdmin(), inspectionHandler.Trigger)
 			}
 		}
 	}

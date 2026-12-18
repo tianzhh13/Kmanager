@@ -25,6 +25,9 @@ func AutoMigrate(db *gorm.DB) error {
 		&models.Ticket{},
 		&models.ConsumerGroupActivity{},
 		&models.ConsumerGroupEvent{},
+		&models.InspectionReport{},
+		&models.InspectionClusterResult{},
+		&models.InspectionItemResult{},
 	)
 
 	if err != nil {

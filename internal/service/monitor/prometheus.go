@@ -777,10 +777,15 @@ func (h *Handler) BatchQueryMetrics(c *gin.Context) {
 		item := &req.Queries[i]
 		var renderedPromql string
 		fail := func(errorType string, detail ...string) {
-			if d := detail[0]; renderedPromql == "" && d != "" {
+			// 防御：部分调用点不传 detail（如未注册 key），空切片直接取 [0] 会 panic（存量 bug 修复）
+			var d string
+			if len(detail) > 0 {
+				d = detail[0]
+			}
+			if renderedPromql == "" && d != "" {
 				renderedPromql = d
 			}
-			results[item.ID] = batchQueryError{Status: "error", ErrorType: errorType, Detail: detail[0]}
+			results[item.ID] = batchQueryError{Status: "error", ErrorType: errorType, Detail: d}
 			failedCount++
 			logger.Warn("batch query item failed",
 				"component", "monitor",
@@ -789,7 +794,7 @@ func (h *Handler) BatchQueryMetrics(c *gin.Context) {
 				"key", item.Key,
 				"promql", renderedPromql,
 				"error_type", errorType,
-				"detail", detail[0])
+				"detail", d)
 		}
 
 		def, ok := Registry[item.Key]
