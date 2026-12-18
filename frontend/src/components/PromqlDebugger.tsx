@@ -1,230 +1,170 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { Drawer, Table, Input, Button, Space, Tag, Typography, Tooltip, message } from 'antd'
-import { BugOutlined, EditOutlined, CheckOutlined, CloseOutlined, UndoOutlined, ClearOutlined, QuestionCircleOutlined } from '@ant-design/icons'
+import { useState, useEffect, useCallback } from 'react'
+import { Drawer, Table, Input, Button, Space, Tag, Typography, Tooltip, Alert, Spin } from 'antd'
+import { BugOutlined, QuestionCircleOutlined, ReloadOutlined } from '@ant-design/icons'
+import { metricsAPI } from '../services/metrics'
+import type { PromqlRegistryEntry } from '../services/metrics'
 
 /**
- * usePromqlOverrides - 管理 PromQL 覆写（state + localStorage）
- * @param storageKey localStorage 存储键
+ * PromqlDebugger —— PromQL 只读调试视图（2026-12-18 重写）
+ *
+ * V2 白名单迁移后，PromQL 由服务端注册表生成（REQ-B1 禁止任意透传），
+ * 原「q() 收集默认 PromQL + localStorage 覆写」机制已失效（面板空白、编辑不生效）。
+ * 现改为：打开时拉取服务端注册表视图接口，按当前集群/broker/topic/group 上下文
+ * 展示真实渲染的 PromQL，只读 + 复制，与实际执行的查询同源（BuildQuery 同一入口）。
  */
-export function usePromqlOverrides(storageKey: string) {
-  const [overrides, setOverrides] = useState<Record<string, string>>({})
-
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(storageKey)
-      if (saved) setOverrides(JSON.parse(saved))
-    } catch { /* ignore */ }
-  }, [storageKey])
-
-  useEffect(() => {
-    localStorage.setItem(storageKey, JSON.stringify(overrides))
-  }, [storageKey, overrides])
-
-  const getQ = useCallback((id: string, defaultQ: string) => {
-    return overrides[id] || defaultQ
-  }, [overrides])
-
-  const setOverride = useCallback((id: string, value: string) => {
-    setOverrides(prev => ({ ...prev, [id]: value }))
-  }, [])
-
-  const resetOverride = useCallback((id: string) => {
-    setOverrides(prev => {
-      const next = { ...prev }
-      delete next[id]
-      return next
-    })
-  }, [])
-
-  const resetAll = useCallback(() => {
-    setOverrides({})
-    localStorage.removeItem(storageKey)
-  }, [storageKey])
-
-  return { overrides, getQ, setOverride, resetOverride, resetAll }
-}
-
-/**
- * useDefaultPromqls - 收集默认 PromQL（在 query 构建时通过 q() 收集）
- * 返回 q() 函数和 ref，传给 PromqlDebugger 展示
- */
-export function useDefaultPromqls(getQ: (id: string, defaultQ: string) => string) {
-  const ref = useRef<Record<string, string>>({})
-
-  const q = useCallback((id: string, defaultQ: string) => {
-    ref.current[id] = defaultQ
-    return getQ(id, defaultQ)
-  }, [getQ])
-
-  return { q, defaultPromqls: ref }
-}
 
 interface PromqlDebuggerProps {
   open: boolean
   onClose: () => void
-  defaultPromqls: Record<string, string>
-  overrides: Record<string, string>
-  onSetOverride: (id: string, value: string) => void
-  onResetOverride: (id: string) => void
-  onResetAll: () => void
-  onApplied?: () => void
-  /** 查询 ID → 对应图表/卡片名称 */
+  clusterId?: number
+  /** 'all' 或省略 = 聚合模式（不带 broker 过滤） */
+  broker?: string
+  topic?: string
+  group?: string
+  /** 查询 key（或去前缀 id）→ 图表/卡片名称 */
   labelMap?: Record<string, string>
 }
 
+const kindTag: Record<string, { color: string; text: string }> = {
+  range: { color: 'blue', text: '范围' },
+  instant: { color: 'green', text: '即时' },
+  both: { color: 'purple', text: '单值卡' },
+}
+
 export const PromqlDebugger: React.FC<PromqlDebuggerProps> = ({
-  open, onClose, defaultPromqls, overrides, onSetOverride, onResetOverride, onResetAll, onApplied, labelMap
+  open, onClose, clusterId, broker, topic, group, labelMap,
 }) => {
-  const [editingId, setEditingId] = useState<string | null>(null)
-  const [editingValue, setEditingValue] = useState('')
+  const [entries, setEntries] = useState<PromqlRegistryEntry[]>([])
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const [searchText, setSearchText] = useState('')
 
-  const dataSource = Object.entries(defaultPromqls)
-    .filter(([id]) => !searchText || id.toLowerCase().includes(searchText.toLowerCase()))
-    .map(([id, defaultQ]) => ({
-      key: id,
-      id,
-      default: defaultQ,
-      effective: overrides[id] || defaultQ,
-      overridden: !!overrides[id],
-    }))
+  const load = useCallback(async () => {
+    if (!clusterId) return
+    setLoading(true)
+    setError(null)
+    try {
+      const res = await metricsAPI.getPromqlRegistry({
+        cluster_id: clusterId,
+        broker: broker && broker !== 'all' ? broker : undefined,
+        topic: topic || undefined,
+        group: group || undefined,
+      })
+      setEntries(res.data.entries || [])
+    } catch (e: any) {
+      setError(e?.response?.data?.error || '加载注册表失败')
+    } finally {
+      setLoading(false)
+    }
+  }, [clusterId, broker, topic, group])
 
-  const handleApply = (id: string) => {
-    onSetOverride(id, editingValue)
-    setEditingId(null)
-    message.success(`已更新: ${id}`)
-  }
+  useEffect(() => {
+    if (open) void load()
+  }, [open, load])
 
-  const handleReset = (id: string) => {
-    onResetOverride(id)
-    message.info(`已重置: ${id}`)
-  }
+  const labelOf = (key: string) => labelMap?.[key] || labelMap?.[key.split('.').pop() || ''] || ''
 
-  const handleResetAll = () => {
-    onResetAll()
-    message.info('已重置所有 PromQL')
-  }
-
-  const overriddenCount = Object.keys(overrides).filter(id => defaultPromqls[id]).length
+  const dataSource = entries
+    .filter(e => {
+      if (!searchText) return true
+      const s = searchText.toLowerCase()
+      return e.key.toLowerCase().includes(s) || labelOf(e.key).toLowerCase().includes(s) || (e.rendered || e.template).toLowerCase().includes(s)
+    })
+    .map(e => ({ ...e, label: labelOf(e.key) }))
 
   return (
     <Drawer
       title={
         <Space>
           <BugOutlined />
-          <span>PromQL 调试</span>
-          {overriddenCount > 0 && <Tag color="orange">{overriddenCount} 项已自定义</Tag>}
+          <span>PromQL 调试（只读）</span>
+          <Tag>{entries.length} 条</Tag>
         </Space>
       }
       open={open}
       onClose={onClose}
-      width={780}
+      width={820}
       extra={
-        <Space>
-          {overriddenCount > 0 && (
-            <Tooltip title="重置所有自定义 PromQL">
-              <Button size="small" icon={<ClearOutlined />} onClick={handleResetAll}>全部重置</Button>
-            </Tooltip>
-          )}
-          {onApplied && (
-            <Button size="small" type="primary" onClick={() => { onApplied(); onClose() }}>
-              应用并刷新
-            </Button>
-          )}
-        </Space>
+        <Button size="small" icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>
       }
     >
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message="白名单模式：PromQL 由服务端注册表生成，此处为实际执行查询的只读视图"
+        description={
+          clusterId
+            ? `当前上下文：集群 ${clusterId}${broker && broker !== 'all' ? ` · Broker ${broker}` : ' · 全部 Broker'}${topic ? ` · Topic ${topic}` : ''}${group ? ` · 消费组 ${group}` : ''}。点击文本可复制。`
+            : '请先选择集群。'
+        }
+      />
       <Input
-        placeholder="搜索查询 ID..."
+        placeholder="搜索 key / 名称 / PromQL..."
         value={searchText}
         onChange={e => setSearchText(e.target.value)}
-        style={{ marginBottom: 12, width: 300 }}
+        style={{ marginBottom: 12, width: 320 }}
         allowClear
       />
-
-      <Table
-        size="small"
-        dataSource={dataSource}
-        pagination={false}
-        scroll={{ y: 'calc(100vh - 240px)' }}
-        columns={[
-          {
-            title: 'ID',
-            dataIndex: 'id',
-            width: 120,
-            render: (id: string) => <Typography.Text strong style={{ fontSize: 11 }}>{id}</Typography.Text>,
-          },
-          {
-            title: 'PromQL',
-            render: (_: unknown, record: any) =>
-              editingId === record.id ? (
-                <Input.TextArea
-                  value={editingValue}
-                  onChange={e => setEditingValue(e.target.value)}
-                  autoSize={{ minRows: 2, maxRows: 8 }}
-                  style={{ fontFamily: 'monospace', fontSize: 11 }}
-                  onKeyDown={e => { if (e.key === 'Enter' && e.ctrlKey) { handleApply(record.id) } }}
-                />
-              ) : (
-                <Typography.Paragraph
-                  copyable
-                  code
-                  style={{
-                    fontFamily: 'monospace',
-                    fontSize: 11,
-                    margin: 0,
-                    cursor: 'pointer',
-                    background: record.overridden ? '#fff7e6' : undefined,
-                    padding: '4px 8px',
-                    borderRadius: 4,
-                  }}
-                  onClick={() => { setEditingId(record.id); setEditingValue(record.effective) }}
-                >
-                  {record.effective}
-                </Typography.Paragraph>
-              ),
-          },
-          {
-            title: '状态',
-            width: 80,
-            render: (_: unknown, record: any) =>
-              record.overridden ? <Tag color="orange" style={{ fontSize: 10 }}>自定义</Tag> : <Tag style={{ fontSize: 10 }}>默认</Tag>,
-          },
-          {
-            title: '操作',
-            width: 160,
-            render: (_: unknown, record: any) =>
-              editingId === record.id ? (
+      {error && <Alert type="error" message={error} style={{ marginBottom: 12 }} />}
+      <Spin spinning={loading}>
+        <Table
+          size="small"
+          rowKey="key"
+          dataSource={dataSource}
+          pagination={false}
+          scroll={{ y: 'calc(100vh - 320px)' }}
+          columns={[
+            {
+              title: 'Key',
+              dataIndex: 'key',
+              width: 190,
+              render: (key: string, record: any) => (
                 <Space size={4}>
-                  <Tooltip title="Ctrl+Enter 快速应用">
-                    <Button size="small" type="primary" icon={<CheckOutlined />} onClick={() => handleApply(record.id)} />
-                  </Tooltip>
-                  <Button size="small" icon={<CloseOutlined />} onClick={() => setEditingId(null)} />
-                </Space>
-              ) : (
-                <Space size={4}>
-                  <Tooltip title="编辑 PromQL">
-                    <Button size="small" icon={<EditOutlined />} onClick={() => { setEditingId(record.id); setEditingValue(record.effective) }} />
-                  </Tooltip>
-                  {record.overridden && (
-                    <Tooltip title="恢复默认">
-                      <Button size="small" icon={<UndoOutlined />} onClick={() => handleReset(record.id)} />
-                    </Tooltip>
-                  )}
-                  {labelMap?.[record.id] && (
-                    <Tooltip title={labelMap[record.id]}>
+                  <Typography.Text strong style={{ fontSize: 11 }}>{key}</Typography.Text>
+                  {record.label && (
+                    <Tooltip title={record.label}>
                       <QuestionCircleOutlined style={{ color: '#999', cursor: 'help' }} />
                     </Tooltip>
                   )}
                 </Space>
               ),
-          },
-        ]}
-      />
-
-      <div style={{ marginTop: 16, color: '#999', fontSize: 12 }}>
-        提示：点击 PromQL 文本即可编辑，Ctrl+Enter 快速应用。修改后的 PromQL 会持久化到 localStorage。
-      </div>
+            },
+            {
+              title: 'PromQL（服务端渲染）',
+              render: (_: unknown, record: PromqlRegistryEntry) => (
+                <>
+                  <Typography.Paragraph
+                    copyable={{ text: record.rendered || record.template }}
+                    code
+                    style={{ fontFamily: 'monospace', fontSize: 11, margin: 0, padding: '4px 8px', borderRadius: 4 }}
+                  >
+                    {record.rendered || record.template}
+                  </Typography.Paragraph>
+                  {record.missing_args && record.missing_args.length > 0 && (
+                    <Typography.Text type="warning" style={{ fontSize: 11 }}>
+                      需选择 {record.missing_args.join('/')} 后渲染（当前展示模板）
+                    </Typography.Text>
+                  )}
+                </>
+              ),
+            },
+            {
+              title: '类型',
+              width: 110,
+              render: (_: unknown, record: PromqlRegistryEntry) => {
+                const k = kindTag[record.kind] || { color: 'default', text: record.kind }
+                return (
+                  <Space size={4}>
+                    <Tag color={k.color} style={{ fontSize: 10 }}>{k.text}</Tag>
+                    {record.rate_window && <Tag style={{ fontSize: 10 }}>rate {record.rate_window}</Tag>}
+                  </Space>
+                )
+              },
+            },
+          ]}
+        />
+      </Spin>
     </Drawer>
   )
 }
@@ -232,18 +172,9 @@ export const PromqlDebugger: React.FC<PromqlDebuggerProps> = ({
 /**
  * DebugButton - 页面上的调试按钮
  */
-export const PromqlDebugButton: React.FC<{
-  onClick: () => void
-  overrideCount?: number
-}> = ({ onClick, overrideCount }) => (
-  <Tooltip title={overrideCount ? `${overrideCount} 项 PromQL 已自定义` : 'PromQL 调试'}>
-    <Button
-      size="small"
-      icon={<BugOutlined />}
-      onClick={onClick}
-      type={overrideCount ? 'primary' : 'default'}
-      ghost={!!overrideCount}
-    >
+export const PromqlDebugButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
+  <Tooltip title="查看服务端实际执行的 PromQL（只读）">
+    <Button size="small" icon={<BugOutlined />} onClick={onClick}>
       PromQL 调试
     </Button>
   </Tooltip>

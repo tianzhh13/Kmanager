@@ -5,7 +5,7 @@ import echarts from '../../utils/echarts'
 import dayjs, { Dayjs } from 'dayjs'
 import DashboardGrid from '../../components/DashboardGrid'
 import { topicService } from '../../services/topic'
-import { usePromqlOverrides, useDefaultPromqls, PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
+import { PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
 import { ClusterMetricsResponse, metricsAPI, BatchQueryItemV2, extractInstantValue, VMQueryResponse } from '../../services/metrics'
 import { formatTimeLabel } from '../../utils/timeAxis'
 import { useAsyncLoad } from '../../hooks/useAsyncLoad'
@@ -73,10 +73,6 @@ const TopicMonitor: React.FC<TopicMonitorProps> = ({ cluster, timeRange, quickRa
   const { run: guardTopics } = useAsyncLoad()
   const { run: guardMetrics } = useAsyncLoad()
   const { run: guardLags } = useAsyncLoad()
-  // V2 迁移：查询走服务端注册表 key+args，前端不再拼 PromQL；q() 覆盖不再参与请求构造，
-  // PromqlDebugger 仅保留只读排查入口（overrides 不再影响实际查询）
-  const { overrides, getQ, setOverride, resetOverride, resetAll } = usePromqlOverrides('topic_monitor')
-  const { defaultPromqls } = useDefaultPromqls(getQ)
 
   const queryLabels: Record<string, string> = {
     produce_rate: 'Topic 生产速率',
@@ -487,7 +483,7 @@ const TopicMonitor: React.FC<TopicMonitorProps> = ({ cluster, timeRange, quickRa
             更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')}
           </span>
         )}
-        <PromqlDebugButton onClick={() => setDebugOpen(true)} overrideCount={Object.keys(overrides).length} />
+        <PromqlDebugButton onClick={() => setDebugOpen(true)} />
       </div>
 
       {!selectedTopic ? (
@@ -661,11 +657,9 @@ const TopicMonitor: React.FC<TopicMonitorProps> = ({ cluster, timeRange, quickRa
     <PromqlDebugger
       open={debugOpen}
       onClose={() => setDebugOpen(false)}
-      defaultPromqls={defaultPromqls.current}
-      overrides={overrides}
-      onSetOverride={setOverride}
-      onResetOverride={resetOverride}
-      onResetAll={resetAll}
+      clusterId={cluster?.cluster_id}
+      topic={selectedTopic || undefined}
+      group={selectedConsumerGroup || undefined}
       labelMap={queryLabels}
     />
     </>

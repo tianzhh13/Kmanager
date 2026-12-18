@@ -4,7 +4,7 @@ import EChartsReact from 'echarts-for-react/lib/core'
 import echarts from '../../utils/echarts'
 import dayjs, { Dayjs } from 'dayjs'
 import DashboardGrid from '../../components/DashboardGrid'
-import { usePromqlOverrides, useDefaultPromqls, PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
+import { PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
 import {
   createAreaChartOption,
   createMultiLineChartOption,
@@ -159,8 +159,6 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
   const [brokerJvmDeadlockedThreads, setBrokerJvmDeadlockedThreads] = useState<number | null>(null)
   const [brokerJvmBufferPoolData, setBrokerJvmBufferPoolData] = useState<any>({})
   const [debugOpen, setDebugOpen] = useState(false)
-  const { overrides, getQ, setOverride, resetOverride, resetAll } = usePromqlOverrides('broker_monitor')
-  const { defaultPromqls } = useDefaultPromqls(getQ)
 
   const queryLabels: Record<string, string> = {
     pro: '生产请求延迟 P99',
@@ -631,7 +629,7 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
         <EChartsReact echarts={echarts} key={`bio-${chartKey}`} option={mkMulti([
           ms(brokerBytesInData, 'In'),
           ms(brokerBytesOutData, 'Out'),
-        ], 'B/s', (v) => formatBytesForChart(v))} style={{ height: 220 }} notMerge={true} />
+        ], '', (v) => formatBytesForChart(v) + '/s')} style={{ height: 220 }} notMerge={true} />
       </div></div>,
     },
     { i: 'bk-repl-io', x: 6, y: 12, w: 6, h: 6, group: '吞吐', component:
@@ -640,7 +638,7 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
         <EChartsReact echarts={echarts} key={`rio-${chartKey}`} option={mkMulti([
           ms(brokerReplicationInData, 'In'),
           ms(brokerReplicationOutData, 'Out'),
-        ], 'B/s', (v) => formatBytesForChart(v))} style={{ height: 220 }} notMerge={true} />
+        ], '', (v) => formatBytesForChart(v) + '/s')} style={{ height: 220 }} notMerge={true} />
       </div></div>,
     },
     { i: 'bk-reassign-io', x: 0, y: 18, w: 6, h: 6, group: '吞吐', component:
@@ -649,7 +647,7 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
         <EChartsReact echarts={echarts} key={`raio-${chartKey}`} option={mkMulti([
           ms(brokerReassignmentInData, 'In'),
           ms(brokerReassignmentOutData, 'Out'),
-        ], 'B/s', (v) => formatBytesForChart(v))} style={{ height: 220 }} notMerge={true} />
+        ], '', (v) => formatBytesForChart(v) + '/s')} style={{ height: 220 }} notMerge={true} />
       </div></div>,
     },
     // ─── 错误与ISR ───
@@ -691,7 +689,7 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
         <EChartsReact echarts={echarts} key={`disk-${chartKey}`} option={mkMulti([
           ms(brokerDiskReadData, 'Read'),
           ms(brokerDiskWriteData, 'Write'),
-        ], 'B/s', (v) => formatBytesForChart(v))} style={{ height: 220 }} notMerge={true} />
+        ], '', (v) => formatBytesForChart(v) + '/s')} style={{ height: 220 }} notMerge={true} />
       </div></div>,
     },
     // ─── Controller与延迟 ───
@@ -818,7 +816,7 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
             更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')}
           </span>
         )}
-        <PromqlDebugButton onClick={() => setDebugOpen(true)} overrideCount={Object.keys(overrides).length} />
+        <PromqlDebugButton onClick={() => setDebugOpen(true)} />
       </div>
 
       {/* Instant Stat Cards (10) */}
@@ -901,12 +899,8 @@ const BrokerMonitor: React.FC<BrokerMonitorProps> = ({ cluster, timeRange, quick
       <PromqlDebugger
         open={debugOpen}
         onClose={() => setDebugOpen(false)}
-        defaultPromqls={defaultPromqls.current}
-        overrides={overrides}
-        onSetOverride={setOverride}
-        onResetOverride={resetOverride}
-        onResetAll={resetAll}
-        onApplied={undefined}
+        clusterId={cluster.cluster_id}
+        broker={selectedBroker}
         labelMap={queryLabels}
       />
     </Spin>

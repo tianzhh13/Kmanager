@@ -5,7 +5,7 @@ import echarts from '../../utils/echarts'
 import dayjs, { Dayjs } from 'dayjs'
 import { useSearchParams } from 'react-router-dom'
 import DashboardGrid from '../../components/DashboardGrid'
-import { usePromqlOverrides, useDefaultPromqls, PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
+import { PromqlDebugger, PromqlDebugButton } from '../../components/PromqlDebugger'
 import { ClusterMetricsResponse, metricsAPI, BatchQueryItemV2, extractInstantValue, extractMultiSeriesRaw, VMErrorResponse, VMQueryResponse } from '../../services/metrics'
 import { amplifyStep, buildTimeAxis, formatTimeLabel, nearestIndexInSorted } from '../../utils/timeAxis'
 import { useAsyncLoad } from '../../hooks/useAsyncLoad'
@@ -66,10 +66,6 @@ const ClusterOverview: React.FC<ClusterOverviewProps> = ({ cluster, timeRange, q
   // Task 4.2：数据加载期 Spin + 失败 Alert（含重试），替代 console.error 静默
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
-  // V2 迁移：查询走服务端注册表 key+args，前端不再拼 PromQL；q() 覆盖不再参与请求构造，
-  // PromqlDebugger 仅保留只读排查入口（overrides 不再影响实际查询）
-  const { overrides, getQ, setOverride, resetOverride, resetAll } = usePromqlOverrides('cluster_overview')
-  const { defaultPromqls } = useDefaultPromqls(getQ)
 
   const queryLabels: Record<string, string> = {
     topicPartitions: '分区总数',
@@ -308,7 +304,7 @@ const ClusterOverview: React.FC<ClusterOverviewProps> = ({ cluster, timeRange, q
             更新于 {dayjs(lastUpdatedAt).format('HH:mm:ss')} · 每 60s 自动刷新
           </span>
         ) : <span />}
-        <PromqlDebugButton onClick={() => setDebugOpen(true)} overrideCount={Object.keys(overrides).length} />
+        <PromqlDebugButton onClick={() => setDebugOpen(true)} />
       </div>
 
       <DashboardGrid
@@ -349,10 +345,10 @@ const ClusterOverview: React.FC<ClusterOverviewProps> = ({ cluster, timeRange, q
           { i: 'consume-rate', x: 6, y: 16, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="集群消费速率" /><EChartsReact echarts={echarts} key={`cr-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', consumeRateData, '#10b981', 'msg/s')} style={{ height: 250 }} notMerge={true} /></div></div> },
           // JMX 趋势图（仅 JMX Exporter 可用时显示）
           ...(jmxAvailable ? [
-          { i: 'bytes-in', x: 0, y: 22, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="字节流入速率" /><EChartsReact echarts={echarts} key={`bi-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', bytesInData, '#10b981', 'bytes/s', formatBytesForChart)} style={{ height: 250 }} notMerge={true} /></div></div> },
-          { i: 'bytes-out', x: 6, y: 22, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="字节流出速率" /><EChartsReact echarts={echarts} key={`bo-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', bytesOutData, '#f59e0b', 'bytes/s', formatBytesForChart)} style={{ height: 250 }} notMerge={true} /></div></div> },
+          { i: 'bytes-in', x: 0, y: 22, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="字节流入速率" /><EChartsReact echarts={echarts} key={`bi-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', bytesInData, '#10b981', '', (v) => formatBytesForChart(v) + '/s')} style={{ height: 250 }} notMerge={true} /></div></div> },
+          { i: 'bytes-out', x: 6, y: 22, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="字节流出速率" /><EChartsReact echarts={echarts} key={`bo-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', bytesOutData, '#f59e0b', '', (v) => formatBytesForChart(v) + '/s')} style={{ height: 250 }} notMerge={true} /></div></div> },
           { i: 'messages-in', x: 0, y: 28, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="消息流入速率" /><EChartsReact echarts={echarts} key={`mi-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', messagesInRateData, '#8b5cf6', 'msg/s')} style={{ height: 250 }} notMerge={true} /></div></div> },
-          { i: 'bytes-rejected', x: 6, y: 28, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="拒绝字节速率" /><EChartsReact echarts={echarts} key={`br-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', bytesRejectedData, '#ef4444', 'bytes/s', formatBytesForChart)} style={{ height: 250 }} notMerge={true} /></div></div> },
+          { i: 'bytes-rejected', x: 6, y: 28, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="拒绝字节速率" /><EChartsReact echarts={echarts} key={`br-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', bytesRejectedData, '#ef4444', '', (v) => formatBytesForChart(v) + '/s')} style={{ height: 250 }} notMerge={true} /></div></div> },
           { i: 'failed-produce', x: 0, y: 34, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="生产请求失败率" /><EChartsReact echarts={echarts} key={`fp-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', failedProduceRateData, '#ef4444', '次/秒')} style={{ height: 250 }} notMerge={true} /></div></div> },
           { i: 'failed-fetch', x: 6, y: 34, w: 6, h: 6, component: <div className="bento-card"><div className="bento-card-inner"><SectionTitle title="拉取请求失败率" /><EChartsReact echarts={echarts} key={`ff-${cluster?.cluster_id}-${quickRange}`} option={buildLineChartOption('', failedFetchRateData, '#f59e0b', '次/秒')} style={{ height: 250 }} notMerge={true} /></div></div> },
           ] : []),
@@ -362,11 +358,7 @@ const ClusterOverview: React.FC<ClusterOverviewProps> = ({ cluster, timeRange, q
       <PromqlDebugger
         open={debugOpen}
         onClose={() => setDebugOpen(false)}
-        defaultPromqls={defaultPromqls.current}
-        overrides={overrides}
-        onSetOverride={setOverride}
-        onResetOverride={resetOverride}
-        onResetAll={resetAll}
+        clusterId={cluster?.cluster_id}
         labelMap={queryLabels}
       />
       <Modal
