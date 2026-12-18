@@ -12,7 +12,6 @@ const Dashboard = lazy(() => import('./pages/Dashboard'))
 const ClusterList = lazy(() => import('./pages/ClusterList'))
 const TopicList = lazy(() => import('./pages/TopicList'))
 const ACLList = lazy(() => import('./pages/ACLList'))
-const Monitor = lazy(() => import('./pages/Monitor'))
 const AuditLog = lazy(() => import('./pages/AuditLog'))
 const UserManagement = lazy(() => import('./pages/UserManagement'))
 const HostMapping = lazy(() => import('./pages/HostMapping'))
@@ -94,7 +93,6 @@ function App() {
                     } />
                     {/* 保留独立路由兼容（旧链接仍然可用，跳转到新页面时携带 clusterId 参数） */}
                     <Route path="/topics" element={<TopicList />} />
-                    <Route path="/monitor" element={<Monitor />} />
                     <Route path="/acls" element={
                       <RequireRole allowedRoles={['super_admin']}>
                         <ACLList />

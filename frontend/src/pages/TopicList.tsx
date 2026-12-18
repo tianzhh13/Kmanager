@@ -154,12 +154,12 @@ const TopicList: React.FC = () => {
 
   const handleGoToMonitor = (topicName: string) => {
     if (!selectedClusterId) return
-    navigate(`/monitor?clusterId=${selectedClusterId}&tab=topic&topicName=${encodeURIComponent(topicName)}`)
+    navigate(`/clusters/monitor?clusterId=${selectedClusterId}&tab=topic&topicName=${encodeURIComponent(topicName)}`)
   }
 
   const handleGoToMonitorWithConsumer = (topicName: string, consumerGroup: string) => {
     if (!selectedClusterId) return
-    navigate(`/monitor?clusterId=${selectedClusterId}&tab=topic&topicName=${encodeURIComponent(topicName)}&consumerGroup=${encodeURIComponent(consumerGroup)}`)
+    navigate(`/clusters/monitor?clusterId=${selectedClusterId}&tab=topic&topicName=${encodeURIComponent(topicName)}&consumerGroup=${encodeURIComponent(consumerGroup)}`)
   }
 
   const handleViewConfig = async (topicName: string) => {
