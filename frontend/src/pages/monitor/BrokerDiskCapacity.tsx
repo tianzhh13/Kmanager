@@ -147,7 +147,9 @@ const BrokerDiskCapacity: React.FC<BrokerDiskCapacityProps> = ({
           const idx = nearestIndexInSorted(axisUnix, t, spacing / 2)
           if (idx >= 0) {
             times.push(fullTimes[idx])
-            values.push(d.series.values[i])
+            // 图表用百分制（0–100）：原始 gauge 为 0–1 使用率，
+            // 若直接入图会出现 Y 轴 0.4 挂 '%' 单位的口径错位（2026-12-18 修复）
+            values.push(d.series.values[i] * 100)
           }
         })
         if (times.length > 0) {
@@ -196,6 +198,10 @@ const BrokerDiskCapacity: React.FC<BrokerDiskCapacityProps> = ({
     },
   ]
 
+  // 趋势图：序列已是百分制，Y 轴固定 0–100，tooltip 不再乘 100
+  const trendOption = createMultiLineChartOption('', trend, '%', (v) => v.toFixed(1) + '%')
+  trendOption.yAxis = { ...trendOption.yAxis, min: 0, max: 100 }
+
   return (
     <div style={{ marginBottom: 20 }}>
       <SectionTitle title="磁盘容量（日志目录）" />
@@ -211,11 +217,11 @@ const BrokerDiskCapacity: React.FC<BrokerDiskCapacityProps> = ({
               style={{ marginBottom: 12 }}
             />
             <div className="bento-card"><div className="bento-card-inner">
-              <SectionTitle title="磁盘使用率趋势（逐盘）" />
+              <SectionTitle title="磁盘使用率趋势" />
               <EChartsReact
                 echarts={echarts}
                 key={`disk-trend-${selectedBroker}-${quickRange}`}
-                option={createMultiLineChartOption('', trend, '%', (v) => (v * 100).toFixed(1) + '%')}
+                option={trendOption}
                 style={{ height: 240 }}
                 notMerge={true}
               />
