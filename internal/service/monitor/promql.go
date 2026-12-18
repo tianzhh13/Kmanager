@@ -306,6 +306,27 @@ var Registry = map[string]MetricDef{
 		Args:       map[string]ArgType{"cluster": ArgClusterID, "broker": ArgBrokerID},
 		RateWindow: "30s",
 	},
+	// 磁盘容量（方案 B，2026-12-18）：collector 远程 DescribeLogDirs v4（Kafka>=3.3）上报的 gauge。
+	// 多数据盘场景：每 broker 每 log.dir 一条序列（broker_id+path 双标签），前端按双标签分组逐盘展示。
+	// 老版本 broker 无此序列 → 前端显示「未采集」提示，巡检侧标未评估。
+	"brokerMonitor.diskUsage": {
+		Key:      "brokerMonitor.diskUsage",
+		Template: `kafka_log_dir_usage_ratio{app="kmanager",cluster_id="{{.cluster}}"{{if .broker}},broker_id="{{.broker}}"{{end}}}`,
+		Kind:     KindRange,
+		Args:     map[string]ArgType{"cluster": ArgClusterID, "broker": ArgBrokerID},
+	},
+	"brokerMonitor.diskTotal": {
+		Key:      "brokerMonitor.diskTotal",
+		Template: `kafka_log_dir_total_bytes{app="kmanager",cluster_id="{{.cluster}}"{{if .broker}},broker_id="{{.broker}}"{{end}}}`,
+		Kind:     KindRange,
+		Args:     map[string]ArgType{"cluster": ArgClusterID, "broker": ArgBrokerID},
+	},
+	"brokerMonitor.diskUsable": {
+		Key:      "brokerMonitor.diskUsable",
+		Template: `kafka_log_dir_usable_bytes{app="kmanager",cluster_id="{{.cluster}}"{{if .broker}},broker_id="{{.broker}}"{{end}}}`,
+		Kind:     KindRange,
+		Args:     map[string]ArgType{"cluster": ArgClusterID, "broker": ArgBrokerID},
+	},
 	"queueTime": {
 		Key:      "queueTime",
 		Template: `kafka_network_requestmetrics_requestqueuetimems{app="kmanager",cluster_id="{{.cluster}}",request="Produce"{{if .broker}},broker_id="{{.broker}}"{{end}}}`,

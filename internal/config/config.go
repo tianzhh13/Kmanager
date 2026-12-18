@@ -20,6 +20,7 @@ type Config struct {
 	Cookie          CookieConfig          `mapstructure:"cookie"`
 	CORS            CORSConfig            `mapstructure:"cors"`
 	Kerberos        KerberosConfig        `mapstructure:"kerberos"`
+	Inspection      InspectionConfig      `mapstructure:"inspection"`
 }
 
 // CookieConfig Cookie 配置
@@ -48,6 +49,16 @@ type SessionConfig struct {
 // SyncWorkerConfig 数据同步 Worker 配置
 type SyncWorkerConfig struct {
 	Interval int `mapstructure:"interval"` // 同步间隔，单位秒，默认 30
+}
+
+// InspectionConfig 定时巡检配置（P0 巡检模块，2026-12-18）
+type InspectionConfig struct {
+	Enabled       bool `mapstructure:"enabled"`        // 是否启用定时巡检，默认 true
+	QuickHour     int  `mapstructure:"quick_hour"`     // 每日快巡时刻（0–23），默认 8
+	DeepWeekday   int  `mapstructure:"deep_weekday"`   // 每周深巡星期（0=周日..6=周六），默认 1（周一）
+	DeepHour      int  `mapstructure:"deep_hour"`      // 深巡时刻（0–23），默认 9
+	RetentionDays int  `mapstructure:"retention_days"` // 报告保留天数，默认 90
+	Concurrency   int  `mapstructure:"concurrency"`    // 单轮巡检并发集群数，默认 5
 }
 
 // CollectorConfig 独立数据采集器配置
@@ -209,6 +220,14 @@ func setDefaults() {
 
 	// SyncWorker 默认配置
 	viper.SetDefault("syncworker.interval", 30)
+
+	// 巡检默认配置（每日 08:00 快巡 + 周一 09:00 深巡）
+	viper.SetDefault("inspection.enabled", true)
+	viper.SetDefault("inspection.quick_hour", 8)
+	viper.SetDefault("inspection.deep_weekday", 1)
+	viper.SetDefault("inspection.deep_hour", 9)
+	viper.SetDefault("inspection.retention_days", 90)
+	viper.SetDefault("inspection.concurrency", 5)
 
 	// Collector 默认配置
 	viper.SetDefault("collector.concurrency", 10)

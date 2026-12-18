@@ -17,6 +17,7 @@ const UserManagement = lazy(() => import('./pages/UserManagement'))
 const HostMapping = lazy(() => import('./pages/HostMapping'))
 const TicketCenter = lazy(() => import('./pages/TicketCenter'))
 const TicketCreate = lazy(() => import('./pages/TicketCreate'))
+const InspectionReport = lazy(() => import('./pages/InspectionReport'))
 
 // 集群管理相关子页面（作为二级路由，也保持独立路由兼容）
 const ClusterTopics = lazy(() => import('./pages/ClusterTopics'))
@@ -101,6 +102,11 @@ function App() {
                     <Route path="/audit-logs" element={
                       <RequireRole allowedRoles={['super_admin', 'cluster_admin']}>
                         <AuditLog />
+                      </RequireRole>
+                    } />
+                    <Route path="/inspections" element={
+                      <RequireRole allowedRoles={['super_admin', 'cluster_admin']}>
+                        <InspectionReport />
                       </RequireRole>
                     } />
                     <Route path="/users" element={

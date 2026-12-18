@@ -82,6 +82,17 @@ collector:
   concurrency: 10  # 并发采集集群数（50+ 集群建议 10-15）
   interval: 30     # 采集间隔，单位秒
 
+# 定时巡检（台账口径 + 17 项计分 + 一票否决分级；取数复用 collector 写入 VM 的指标）
+# 磁盘水位项依赖 collector 的 DescribeLogDirs v4 采集（broker 需 Kafka >= 3.3，
+# 低版本集群磁盘项自动标「未评估」，不影响其余项计分）
+inspection:
+  enabled: true        # 是否启用定时巡检
+  quick_hour: 8        # 每日快巡时刻（0–23）
+  deep_weekday: 1      # 每周深巡星期（0=周日 .. 6=周六），默认周一
+  deep_hour: 9         # 深巡时刻（0–23）
+  retention_days: 90   # 报告保留天数
+  concurrency: 5       # 单轮巡检并发集群数
+
 # 配置说明：
 # 1. JWT Secret: 用于签名 JWT Token，必须保密
 # 2. Encryption Key: 用于加密集群认证信息，必须是 32 字节（Base64 编码后 44 字符）

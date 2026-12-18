@@ -559,6 +559,9 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 	}()
 	activityWG.Wait()
 
+	// 磁盘容量阶段（方案 B）：远程 DescribeLogDirs v4 → gauge，复用池化连接
+	logDirMetrics, logDirsOK := c.collectLogDirMetrics(adminCtx, cluster, adminClient)
+
 	jmxCollected := <-jmxResult
 	jmxMetrics := jmxCollected.metrics
 	if !adminHealthy {
@@ -589,6 +592,17 @@ func (c *Collector) collectCluster(parent context.Context, cluster *models.Clust
 			Labels: map[string]string{"cluster_id": clusterIDLabel, "cluster_name": cluster.ClusterName, "source": "jmx"},
 		})
 	}
+	// 磁盘容量源可用性（broker < 3.3 或采集失败时为 0，巡检侧据此标「未评估」）
+	all = append(all, logDirMetrics...)
+	logDirsUp := 0.0
+	if logDirsOK {
+		logDirsUp = 1
+	}
+	all = append(all, victoriametrics.Metric{
+		Name:   "kafka_cluster_collector_source_up",
+		Value:  logDirsUp,
+		Labels: map[string]string{"cluster_id": clusterIDLabel, "cluster_name": cluster.ClusterName, "source": "logdirs"},
+	})
 
 	// 健康判定（REQ-A5）：AdminClient 探测失败即 unhealthy，无论 JMX 是否配置；
 	// Admin 正常但已配置的 JMX 不可用 → degraded。

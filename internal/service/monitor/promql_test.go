@@ -53,7 +53,7 @@ func requiredOnlyArgs(def MetricDef) map[string]string {
 func TestPromQLRegistryRenderAll(t *testing.T) {
 	const (
 		wantCO = 26 // ClusterOverview.tsx:148-183
-		wantBM = 53 // BrokerMonitor.tsx:257-311
+		wantBM = 56 // BrokerMonitor.tsx:257-311（53）+ 磁盘容量 3 key（方案 B，2026-12-18）
 		wantTM = 10 // TopicMonitor.tsx:126-266
 	)
 	if len(Registry) != wantCO+wantBM+wantTM {
@@ -110,6 +110,38 @@ func assertRendered(t *testing.T, key, got string) {
 	}
 	if !strings.Contains(got, `app="kmanager"`) {
 		t.Errorf("key %q 缺少模板固定 app=\"kmanager\" 标签: %s", key, got)
+	}
+}
+
+// TestPromQLDiskKeys 磁盘容量 3 key（方案 B）：双态渲染 + 指标名逐字校验。
+// 多数据盘场景依赖 broker_id+path 双标签序列原样返回，模板不得加聚合函数。
+func TestPromQLDiskKeys(t *testing.T) {
+	cases := map[string]string{
+		"brokerMonitor.diskUsage":  "kafka_log_dir_usage_ratio",
+		"brokerMonitor.diskTotal":  "kafka_log_dir_total_bytes",
+		"brokerMonitor.diskUsable": "kafka_log_dir_usable_bytes",
+	}
+	for key, metric := range cases {
+		def, ok := Registry[key]
+		if !ok {
+			t.Fatalf("缺少磁盘 key %q", key)
+		}
+		got, err := BuildQuery(key, fullArgs(def))
+		if err != nil {
+			t.Fatalf("key %q broker 模式渲染失败: %v", key, err)
+		}
+		want := metric + `{app="kmanager",cluster_id="3",broker_id="2"}`
+		if got != want {
+			t.Errorf("key %q broker 模式 = %s, want %s", key, got, want)
+		}
+		gotAll, err := BuildQuery(key, requiredOnlyArgs(def))
+		if err != nil {
+			t.Fatalf("key %q all 模式渲染失败: %v", key, err)
+		}
+		wantAll := metric + `{app="kmanager",cluster_id="3"}`
+		if gotAll != wantAll {
+			t.Errorf("key %q all 模式 = %s, want %s", key, gotAll, wantAll)
+		}
 	}
 }
 
