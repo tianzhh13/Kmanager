@@ -251,3 +251,24 @@ func TestRenderPromQL(t *testing.T) {
 		t.Fatalf("unexpected render: %s", q)
 	}
 }
+
+// 回归（2026-12-18 详情空白 bug）：明细行必须绑定报告 ID，
+// 否则以 report_id=0 落库，详情按 report_id 查询为空。
+func TestBindReportID(t *testing.T) {
+	cr := &models.InspectionClusterResult{ClusterID: 7}
+	items := []*models.InspectionItemResult{
+		{ClusterID: 7, ItemKey: "disk_usage"},
+		{ClusterID: 7, ItemKey: "lag_catchup"},
+	}
+	bindReportID(42, cr, items)
+	if cr.ReportID != 42 {
+		t.Fatalf("cluster result ReportID = %d, want 42", cr.ReportID)
+	}
+	for _, it := range items {
+		if it.ReportID != 42 {
+			t.Fatalf("item %s ReportID = %d, want 42", it.ItemKey, it.ReportID)
+		}
+	}
+	// nil 防御
+	bindReportID(42, nil, []*models.InspectionItemResult{nil})
+}

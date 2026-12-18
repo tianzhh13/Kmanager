@@ -121,6 +121,7 @@ func (s *Service) execute(report *models.InspectionReport) {
 			defer func() { <-sem }()
 
 			cr, items := s.evaluateCluster(ctx, cl)
+			bindReportID(report.ReportID, cr, items)
 			mu.Lock()
 			clusterRows = append(clusterRows, cr)
 			itemRows = append(itemRows, items...)
@@ -191,6 +192,19 @@ func (s *Service) listLedgerClusters(ctx context.Context) ([]*models.Cluster, er
 		}
 	}
 	return active, nil
+}
+
+// bindReportID 将明细行绑定到报告（修复 2026-12-18：此前明细未赋 ReportID，
+// 全部以 report_id=0 落库，导致报告详情按 report_id 查询为空）。
+func bindReportID(reportID int64, cr *models.InspectionClusterResult, items []*models.InspectionItemResult) {
+	if cr != nil {
+		cr.ReportID = reportID
+	}
+	for _, it := range items {
+		if it != nil {
+			it.ReportID = reportID
+		}
+	}
 }
 
 // evaluateCluster 单集群评估：逐项取数 → 评估 → 计分
