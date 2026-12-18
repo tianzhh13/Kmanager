@@ -118,6 +118,16 @@ export interface BatchQueryResponseV2 {
   results: Record<string, VMQueryResponse | VMErrorResponse>
 }
 
+/** PromQL 注册表只读视图条目（服务端渲染） */
+export interface PromqlRegistryEntry {
+  key: string
+  template: string
+  rendered?: string
+  kind: 'range' | 'instant' | 'both' | string
+  rate_window?: string
+  missing_args?: string[]
+}
+
 // ============================================================
 // 批量查询结果提取工具函数
 // ============================================================
@@ -297,6 +307,10 @@ export function extractDiskInstantValues(response: VMQueryResponse | VMErrorResp
 // ============================================================
 
 export const metricsAPI = {
+  // PromQL 注册表只读视图（调试面板数据源：服务端按上下文渲染真实 PromQL）
+  getPromqlRegistry: (params: { cluster_id: number; broker?: string; topic?: string; group?: string }) =>
+    axios.get<{ entries: PromqlRegistryEntry[] }>('/metrics/promql-registry', { params }),
+
   // 获取集群指标（整合所有数据）
   getClusterMetrics: (clusterId: number) =>
     axios.get<ClusterMetricsResponse>(`/metrics/cluster/${clusterId}`),

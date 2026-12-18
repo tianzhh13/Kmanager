@@ -125,11 +125,11 @@ export function createAreaChartOption(
 
   const tooltipFormatter = (params: any) => {
     if (!params || params.length === 0) return ''
+    // formatter 输出已含单位（如 "4.66 GB/s"），不再拼接 unit，避免 "GB B/s" 双重单位
     const val = formatter
       ? formatter(params[0].value)
-      : (params[0].value?.toFixed(2) ?? '0')
-    const unitStr = unit ? ` ${unit}` : ''
-    return `<span style="font-weight:600;font-size:13px;">${params[0].axisValue}</span><br/><span style="color:${color};font-weight:700;">●</span> ${val}${unitStr}`
+      : `${params[0].value?.toFixed(2) ?? '0'}${unit ? ` ${unit}` : ''}`
+    return `<span style="font-weight:600;font-size:13px;">${params[0].axisValue}</span><br/><span style="color:${color};font-weight:700;">●</span> ${val}`
   }
 
   return {
@@ -218,6 +218,9 @@ export function createMultiLineChartOption(
       ...SHARED_Y_AXIS,
       name: yAxisName || undefined,
       nameTextStyle: { fontFamily: "'JetBrains Mono', monospace", fontSize: 11, color: '#a8a29e', padding: [0, 0, 0, -20] },
+      // Y 轴刻度与 tooltip 同口径格式化（修复：此前多序列图 Y 轴画原始值如 5000000000 挂 'B/s'，
+      // 与 tooltip 的 "4.66 GB" 口径错位，2026-12-18）
+      axisLabel: tooltipFormatter ? { ...SHARED_AXIS_STYLE.axisLabel, formatter: tooltipFormatter } : SHARED_AXIS_STYLE.axisLabel,
     },
     series: seriesList.map((s, idx) => ({
       ...ROUNDED_LINE_STYLE,
