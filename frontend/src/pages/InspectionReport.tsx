@@ -249,7 +249,7 @@ const InspectionReportPage: React.FC = () => {
   const itemColumns: ColumnsType<InspectionItemResult> = [
     { title: '维度', dataIndex: 'dimension', width: 130 },
     { title: '巡检项', dataIndex: 'item_name', width: 260 },
-    { title: '分值', dataIndex: 'weight', width: 70 },
+    { title: '分值', dataIndex: 'weight', width: 70, render: (v) => (v === 0 ? <Tag>审计</Tag> : v) },
     {
       title: '档位', dataIndex: 'level', width: 110,
       render: (v, r) => (
@@ -259,7 +259,7 @@ const InspectionReportPage: React.FC = () => {
         </Space>
       ),
     },
-    { title: '得分', dataIndex: 'score', width: 70, render: (v, r) => (r.level === 'UNEVALUATED' ? '-' : v) },
+    { title: '得分', dataIndex: 'score', width: 70, render: (v, r) => (r.weight === 0 ? <Text type="secondary">不计分</Text> : r.level === 'UNEVALUATED' ? '-' : v) },
     { title: '结论', dataIndex: 'reason' },
   ]
 
@@ -274,8 +274,8 @@ const InspectionReportPage: React.FC = () => {
               <Dropdown
                 menu={{
                   items: [
-                    { key: 'quick', label: '快速巡检（17 项即时值）' },
-                    { key: 'deep', label: '深度巡检（含趋势分析）' },
+                    { key: 'quick', label: '快速巡检（17 项即时快照）' },
+                    { key: 'deep', label: '深度巡检（趋势复核＋8 项审计）' },
                   ],
                   onClick: ({ key }) => handleTrigger(key as 'quick' | 'deep'),
                 }}
@@ -361,6 +361,13 @@ const InspectionReportPage: React.FC = () => {
             <Text type="secondary" style={{ display: 'block', marginTop: 12, fontSize: 12 }}>
               计分口径：总分 100 扣分制（OK 满分 / WARN 扣半 / CRIT 扣光）；缺数据项未评估并按已评估权重归一化；
               覆盖率 &lt;60% 不予分级；一票否决直接 CRIT；分档 ≥90 OK / 75–89 WARN / &lt;75 CRIT。
+              {detailReport.report_type === 'deep' && (
+                <>
+                  <br />
+                  深巡增强：7 项持续性/趋势复核（URP 持续≥30min、Lag 恶化、7 天 broker 抖动、unclean 回看 7d、磁盘 30d 趋势、ISR 6h、错误 1h）；
+                  另附 8 项深巡审计（低副本 / 僵尸 Topic / 僵尸消费组 / 迁移卡住 / 删除卡住 / 重启事件 / rebalance 风暴 / 采集质量），只出发现不计分不否决。
+                </>
+              )}
             </Text>
           </>
         ) : (

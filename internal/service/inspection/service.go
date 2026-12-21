@@ -208,8 +208,8 @@ func bindReportID(reportID int64, cr *models.InspectionClusterResult, items []*m
 }
 
 // evaluateCluster 单集群评估：逐项取数 → 评估 → 计分。
-// reportType=deep 且项挂载了 DeepEvaluate 时，追加 DeepQueries（范围/即时）复核，
-// 实现持续性/趋势判定（见 deep.go）；其余项与快巡同口径。
+// reportType=deep 时：① 挂载 DeepEvaluate 的项追加范围/即时复核（deep.go）；
+// ② 额外执行 8 项深巡审计（deep_audit.go，Weight=0 只出发现不计分不否决）。
 func (s *Service) evaluateCluster(ctx context.Context, cl *models.Cluster, reportType string) (*models.InspectionClusterResult, []*models.InspectionItemResult) {
 	outcomes := make(map[string]Outcome, len(Items))
 	items := make([]*models.InspectionItemResult, 0, len(Items))
@@ -246,6 +246,25 @@ func (s *Service) evaluateCluster(ctx context.Context, cl *models.Cluster, repor
 			it.Score = it.Weight / 2
 		default:
 			it.Score = 0
+		}
+	}
+
+	// 深巡审计层：只出发现，不计分不否决（Weight=0，不进 ScoreCluster）
+	if reportType == models.InspectionTypeDeep {
+		for _, a := range AuditItems {
+			values := s.queryValues(ctx, cl.ClusterID, a.Queries)
+			var entities []string
+			if a.ListQuery != "" {
+				raw, err := s.monitorSvc.QueryMetricsInstant(ctx, renderPromQL(a.ListQuery, cl.ClusterID))
+				if err != nil {
+					logger.Debug("Inspection audit list query failed", "cluster_id", cl.ClusterID, "audit", a.Key, "error", err)
+				} else {
+					entities = extractEntities(parseInstantSeries(raw))
+				}
+			}
+			outcome := a.Evaluate(values, entities)
+			evidenceJSON, _ := json.Marshal(outcome.Evidence)
+			items = append(items, auditOutcomeToItem(cl.ClusterID, a, outcome, string(evidenceJSON)))
 		}
 	}
 
@@ -382,6 +401,44 @@ func parseInstantScalar(raw []byte) *float64 {
 		return nil
 	}
 	return &f
+}
+
+// promVectorResponse 即时查询多序列响应（审计实体清单用，带标签）
+type promVectorResponse struct {
+	Status string `json:"status"`
+	Data   struct {
+		Result []struct {
+			Metric map[string]string `json:"metric"`
+			Value  []interface{}     `json:"value"`
+		} `json:"result"`
+	} `json:"data"`
+}
+
+// parseInstantSeries 解析即时查询全部序列（标签+值）；空/畸形返回 nil，NaN/Inf 过滤。
+func parseInstantSeries(raw []byte) []SeriesEntity {
+	var resp promVectorResponse
+	if err := json.Unmarshal(raw, &resp); err != nil || resp.Status != "success" {
+		return nil
+	}
+	if len(resp.Data.Result) == 0 {
+		return nil
+	}
+	out := make([]SeriesEntity, 0, len(resp.Data.Result))
+	for _, r := range resp.Data.Result {
+		if len(r.Value) < 2 {
+			continue
+		}
+		str, okk := r.Value[1].(string)
+		if !okk {
+			continue
+		}
+		f, err := strconv.ParseFloat(str, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			continue
+		}
+		out = append(out, SeriesEntity{Labels: r.Metric, Value: f})
+	}
+	return out
 }
 
 // ── 调度器 ──────────────────────────────────────────────────────────────

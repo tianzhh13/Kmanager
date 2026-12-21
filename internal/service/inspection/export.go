@@ -81,6 +81,8 @@ func (s *Service) ExportText(ctx context.Context, reportID int64) (string, error
 	if report.ReportType == models.InspectionTypeDeep {
 		b.WriteString("深巡口径: URP 持续≥30min 升 CRIT；Lag 较 1h 前翻倍且>5min 判持续恶化；broker 7 天掉线恢复抖动检测；\n")
 		b.WriteString("          unclean 选举回看 7 天；磁盘趋势 30d 窗口；ISR shrink 6h 窗口；请求错误 1h 平滑。\n")
+		b.WriteString("深巡审计: 额外 8 项发现（低副本/僵尸Topic/僵尸消费组/迁移卡住/删除卡住/重启事件/rebalance风暴/采集质量），\n")
+		b.WriteString("          只出发现不计分不否决，CRIT/WARN 发现见各集群明细 [深巡审计] 行。\n")
 	}
 	return b.String(), nil
 }
