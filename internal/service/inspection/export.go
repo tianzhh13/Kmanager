@@ -78,6 +78,10 @@ func (s *Service) ExportText(ctx context.Context, reportID int64) (string, error
 	b.WriteString("计分口径: 总分100扣分制（OK满分/WARN扣半/CRIT扣光），缺数据项未评估并按已评估权重归一化；\n")
 	b.WriteString("          覆盖率<60%不予分级；一票否决（Controller/Offline分区/Broker缺失/日志目录离线/unclean选举）直接CRIT；\n")
 	b.WriteString("          分档 ≥90 OK / 75–89 WARN / <75 CRIT；整体结论取最差集群。\n")
+	if report.ReportType == models.InspectionTypeDeep {
+		b.WriteString("深巡口径: URP 持续≥30min 升 CRIT；Lag 较 1h 前翻倍且>5min 判持续恶化；broker 7 天掉线恢复抖动检测；\n")
+		b.WriteString("          unclean 选举回看 7 天；磁盘趋势 30d 窗口；ISR shrink 6h 窗口；请求错误 1h 平滑。\n")
+	}
 	return b.String(), nil
 }
 
