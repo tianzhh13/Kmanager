@@ -11,8 +11,8 @@ package inspection
 //   - 全部 PromQL 为服务端固定模板（cluster_id 来自平台台账数据库，非用户输入），
 //     指标均来自 collector 现有采集管道 + 新增 kafka_log_dir_* 磁盘 gauge。
 //
-// 已知简化（v1，后续可迭代）：
-//   - URP「持续>30min」与 Lag「持续恶化」需要范围查询对比，v1 用即时值判定；
+// 快巡/深巡口径（2026-12-21 深巡差异化落地）：
+//   - 快巡 = 17 项即时值快照；深巡 = 同 17 项 + 持续性/趋势判定（见 deep.go，7 项有差异）；
 //   - 请求延迟分位数未纳入，性能项以错误率 + 线程空闲率覆盖；
 //   - 磁盘仅覆盖 log.dirs 所在文件系统（DescribeLogDirs 口径），根分区不在本平台数据源内。
 
@@ -57,6 +57,10 @@ type ItemDef struct {
 	Veto      bool // CRIT 时是否触发一票否决
 	Queries   []QuerySpec
 	Evaluate  func(v Values) Outcome
+	// 深巡差异化（可选，deep.go init 挂载）：深巡时先跑 Queries 再跑 DeepQueries，
+	// 交给 DeepEvaluate 复核；未挂载的项深巡与快巡同口径。
+	DeepQueries  []DeepQuerySpec
+	DeepEvaluate func(v Values, d *DeepData) Outcome
 }
 
 func ok(reason string, ev map[string]interface{}) Outcome {
@@ -353,27 +357,7 @@ var Items = []ItemDef{
 			{"deriv", `max(deriv(kafka_log_dir_usage_ratio{` + base + `}[7d]))`},
 			{"days", `min(((1 - kafka_log_dir_usage_ratio{` + base + `}) / (deriv(kafka_log_dir_usage_ratio{` + base + `}[7d]) * 86400)) > 0)`},
 		},
-		Evaluate: func(v Values) Outcome {
-			d, has := val(v, "deriv")
-			if !has {
-				return uneval("磁盘历史序列不足（新部署 gauge 需积累数据）")
-			}
-			if d <= 0 {
-				return ok("使用率无增长趋势", ev("deriv_per_s", d))
-			}
-			days, hasDays := val(v, "days")
-			if !hasDays {
-				return crit("使用率已达/超 100%，无剩余容量", ev("deriv_per_s", d))
-			}
-			e := ev("days_until_full", days, "warn_days", 30, "crit_days", 7)
-			if days < 7 {
-				return crit(fmt.Sprintf("预计 %.1f 天后写满（<7 天），立即扩容/清理", days), e)
-			}
-			if days < 30 {
-				return warn(fmt.Sprintf("预计 %.1f 天后写满（<30 天），规划扩容", days), e)
-			}
-			return ok(fmt.Sprintf("预计 %.1f 天后写满（≥30 天）", days), e)
-		},
+		Evaluate: func(v Values) Outcome { return diskTrendEval(v, "7d") },
 	},
 	{
 		Key: "leader_balance", Name: "Leader 均衡度", Dimension: DimResourceDisk, Weight: 2,

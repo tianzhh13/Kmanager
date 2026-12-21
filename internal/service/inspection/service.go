@@ -120,7 +120,7 @@ func (s *Service) execute(report *models.InspectionReport) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			cr, items := s.evaluateCluster(ctx, cl)
+			cr, items := s.evaluateCluster(ctx, cl, report.ReportType)
 			bindReportID(report.ReportID, cr, items)
 			mu.Lock()
 			clusterRows = append(clusterRows, cr)
@@ -207,14 +207,20 @@ func bindReportID(reportID int64, cr *models.InspectionClusterResult, items []*m
 	}
 }
 
-// evaluateCluster 单集群评估：逐项取数 → 评估 → 计分
-func (s *Service) evaluateCluster(ctx context.Context, cl *models.Cluster) (*models.InspectionClusterResult, []*models.InspectionItemResult) {
+// evaluateCluster 单集群评估：逐项取数 → 评估 → 计分。
+// reportType=deep 且项挂载了 DeepEvaluate 时，追加 DeepQueries（范围/即时）复核，
+// 实现持续性/趋势判定（见 deep.go）；其余项与快巡同口径。
+func (s *Service) evaluateCluster(ctx context.Context, cl *models.Cluster, reportType string) (*models.InspectionClusterResult, []*models.InspectionItemResult) {
 	outcomes := make(map[string]Outcome, len(Items))
 	items := make([]*models.InspectionItemResult, 0, len(Items))
 
 	for _, def := range Items {
 		values := s.queryValues(ctx, cl.ClusterID, def.Queries)
 		outcome := def.Evaluate(values)
+		if reportType == models.InspectionTypeDeep && def.DeepEvaluate != nil {
+			deep := s.queryDeep(ctx, cl.ClusterID, def.DeepQueries)
+			outcome = def.DeepEvaluate(values, deep)
+		}
 		outcomes[def.Key] = outcome
 
 		evidenceJSON, _ := json.Marshal(outcome.Evidence)
@@ -275,6 +281,76 @@ func (s *Service) queryValues(ctx context.Context, clusterID int64, queries []Qu
 		values[q.Name] = parseInstantScalar(raw)
 	}
 	return values
+}
+
+// queryDeep 执行深巡附加查询：RangeWindow>0 走范围查询（回看窗口），否则即时查询。
+// 失败/无数据的序列记为空，由 DeepEvaluate 自行降级（不伪装）。
+func (s *Service) queryDeep(ctx context.Context, clusterID int64, specs []DeepQuerySpec) *DeepData {
+	d := &DeepData{Instant: make(Values, len(specs)), Ranges: make(map[string][]Sample)}
+	for _, q := range specs {
+		promql := renderPromQL(q.PromQL, clusterID)
+		if q.RangeWindow > 0 {
+			step := q.Step
+			if step == "" {
+				step = "1m"
+			}
+			end := time.Now()
+			raw, err := s.monitorSvc.QueryMetricsRange(ctx, promql, end.Add(-q.RangeWindow), end, step)
+			if err != nil {
+				logger.Debug("Inspection deep range query failed", "cluster_id", clusterID, "query", q.Name, "error", err)
+				continue
+			}
+			d.Ranges[q.Name] = parseRangeSamples(raw)
+		} else {
+			raw, err := s.monitorSvc.QueryMetricsInstant(ctx, promql)
+			if err != nil {
+				logger.Debug("Inspection deep instant query failed", "cluster_id", clusterID, "query", q.Name, "error", err)
+				continue
+			}
+			d.Instant[q.Name] = parseInstantScalar(raw)
+		}
+	}
+	return d
+}
+
+// promRangeResponse Prometheus/VM 范围查询响应（matrix）
+type promRangeResponse struct {
+	Status string `json:"status"`
+	Data   struct {
+		ResultType string `json:"resultType"`
+		Result     []struct {
+			Values [][]interface{} `json:"values"`
+		} `json:"result"`
+	} `json:"data"`
+}
+
+// parseRangeSamples 解析范围查询首条序列（深巡范围查询均为聚合单序列）；
+// 空结果/畸形响应返回 nil。时间戳取整秒，值过滤 NaN/Inf。
+func parseRangeSamples(raw []byte) []Sample {
+	var resp promRangeResponse
+	if err := json.Unmarshal(raw, &resp); err != nil || resp.Status != "success" {
+		return nil
+	}
+	if len(resp.Data.Result) == 0 {
+		return nil
+	}
+	samples := make([]Sample, 0, len(resp.Data.Result[0].Values))
+	for _, pair := range resp.Data.Result[0].Values {
+		if len(pair) < 2 {
+			continue
+		}
+		tf, okT := pair[0].(float64)
+		vs, okV := pair[1].(string)
+		if !okT || !okV {
+			continue
+		}
+		v, err := strconv.ParseFloat(vs, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			continue
+		}
+		samples = append(samples, Sample{T: int64(tf), V: v})
+	}
+	return samples
 }
 
 // promInstantResponse Prometheus/VM 即时查询响应（vector 单值）
