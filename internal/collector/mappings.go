@@ -62,6 +62,8 @@ var directMappings = map[string]string{
 	// 副本管理
 	"kafka_server_replicamanager_partitioncount":        "kafka_server_replicamanager_partitioncount",
 	"kafka_server_replicamanager_reassigningpartitions": "kafka_server_replicamanager_reassigningpartitions",
+	// 删除卡住审计（深巡 audit_stuck_delete，2026-12-21）
+	"kafka_controller_kafkacontroller_topicsineligibletodeletecount": "kafka_controller_kafkacontroller_topicsineligibletodeletecount",
 }
 
 // dualNameMappings — 支持 JMX 新旧两种命名的直接映射
