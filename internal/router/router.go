@@ -109,6 +109,9 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 	messageSvc := message.NewService(clusterRepo, encryptionSvc, permissionSvc, kerberosBaseDir)
 	aclSvc := acl.NewService(aclRepo, clusterRepo, encryptionSvc, kerberosBaseDir)
 	auditSvc := audit.NewService(auditLogRepo)
+	// 审计兜底：channel 满/DB 写失败落盘 JSONL，启动即回放＋周期补录（2026-12-21）
+	auditSvc.EnableFallback(cfg.Audit.FallbackPath)
+	auditSvc.StartFallbackReplay(context.Background(), time.Duration(cfg.Audit.ReplayInterval)*time.Second)
 	monitorSvc := monitor.NewService(clusterRepo, encryptionSvc, vmClient, kerberosBaseDir)
 	userSvc := user.NewService(userRepo)
 	scramSvc := scram.NewService(scramUserRepo, clusterRepo, encryptionSvc, kerberosBaseDir)
@@ -352,10 +355,10 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 				metrics.GET("/consumer-groups/:id", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.GetConsumerGroupLags)
 				// 单个消费者组详情
 				metrics.GET("/consumer-group/:id", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.GetConsumerGroupInfo)
-			// 批量查询指标（白名单 key + 服务端 PromQL 生成；:id 使集群权限守卫与 topic 权限校验生效）
-			metrics.POST("/batch-query/:id", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.BatchQueryMetrics)
-			// PromQL 注册表只读视图（调试面板数据源，服务端渲染真实 PromQL）
-			metrics.GET("/promql-registry", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.GetPromQLRegistry)
+				// 批量查询指标（白名单 key + 服务端 PromQL 生成；:id 使集群权限守卫与 topic 权限校验生效）
+				metrics.POST("/batch-query/:id", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.BatchQueryMetrics)
+				// PromQL 注册表只读视图（调试面板数据源，服务端渲染真实 PromQL）
+				metrics.GET("/promql-registry", clusterPermissionMiddleware.RequireClusterAccess(), monitorHandler.GetPromQLRegistry)
 			}
 
 			// 审计日志路由（仅管理员可见）
@@ -363,6 +366,7 @@ func Setup(cfg *config.Config, db *gorm.DB) *gin.Engine {
 			auditLogs.Use(middleware.RequireSuperAdminOrClusterAdmin())
 			{
 				auditLogs.GET("", auditLogHandler.ListAuditLogs)
+				auditLogs.GET("/filters", auditLogHandler.GetFilters)
 				auditLogs.GET("/export", auditLogHandler.ExportLogs)
 				auditLogs.GET("/:id", auditLogHandler.GetAuditLogDetail)
 				auditLogs.DELETE("/clean", permissionMiddleware.RequireSuperAdmin(), auditLogHandler.CleanLogs)

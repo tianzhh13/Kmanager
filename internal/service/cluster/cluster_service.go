@@ -13,6 +13,7 @@ import (
 	"kafka-management-platform/internal/logger"
 	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/repository"
+	"kafka-management-platform/internal/service/audit"
 	"kafka-management-platform/pkg/encryption"
 	"kafka-management-platform/pkg/kafka"
 	"kafka-management-platform/pkg/kerberos"
@@ -404,6 +405,14 @@ func (s *Service) UpdateCluster(ctx context.Context, clusterID int64, req *Updat
 		return err
 	}
 
+	// 审计前值快照（不含凭据，2026-12-21）
+	audit.SetBefore(ctx, map[string]interface{}{
+		"cluster_name":      cluster.ClusterName,
+		"jmx_exporter_urls": cluster.JMXExporterURLs,
+		"description":       cluster.Description,
+		"status":            string(cluster.Status),
+	})
+
 	// 更新字段
 	if req.ClusterName != "" {
 		cluster.ClusterName = req.ClusterName
@@ -418,7 +427,16 @@ func (s *Service) UpdateCluster(ctx context.Context, clusterID int64, req *Updat
 		cluster.Status = req.Status
 	}
 
-	return s.clusterRepo.Update(ctx, cluster)
+	if err := s.clusterRepo.Update(ctx, cluster); err != nil {
+		return err
+	}
+	audit.SetAfter(ctx, map[string]interface{}{
+		"cluster_name":      cluster.ClusterName,
+		"jmx_exporter_urls": cluster.JMXExporterURLs,
+		"description":       cluster.Description,
+		"status":            string(cluster.Status),
+	})
+	return nil
 }
 
 // prepareKerberosAuthConfigForUpdate 准备更新时的 Kerberos 配置
@@ -551,10 +569,10 @@ func (s *Service) ListClusters(ctx context.Context, userID int64, role models.Us
 
 // ClusterOption 集群基础信息（工单申请选择集群用，所有登录用户可见，不含连接与认证细节）
 type ClusterOption struct {
-	ClusterID     int64               `json:"cluster_id"`
-	ClusterName   string              `json:"cluster_name"`
-	AuthType      models.AuthType     `json:"auth_type"`
-	SASLMechanism string              `json:"sasl_mechanism"`
+	ClusterID     int64                `json:"cluster_id"`
+	ClusterName   string               `json:"cluster_name"`
+	AuthType      models.AuthType      `json:"auth_type"`
+	SASLMechanism string               `json:"sasl_mechanism"`
 	Status        models.ClusterStatus `json:"status"`
 }
 

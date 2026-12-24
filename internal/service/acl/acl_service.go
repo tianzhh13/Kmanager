@@ -9,6 +9,7 @@ import (
 	"kafka-management-platform/internal/logger"
 	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/repository"
+	"kafka-management-platform/internal/service/audit"
 	"kafka-management-platform/pkg/encryption"
 	"kafka-management-platform/pkg/kafka"
 
@@ -171,6 +172,18 @@ func (s *Service) DeleteACL(ctx context.Context, aclID int64) error {
 		return err
 	}
 
+	// 审计前值：删除前快照 ACL 规则（2026-12-21）
+	audit.SetBefore(ctx, map[string]interface{}{
+		"principal":        aclModel.Principal,
+		"resource_type":    aclModel.ResourceType,
+		"resource_name":    aclModel.ResourceName,
+		"resource_pattern": aclModel.ResourcePattern,
+		"operation":        aclModel.Operation,
+		"permission_type":  aclModel.PermissionType,
+		"host":             aclModel.Host,
+		"cluster_id":       aclModel.ClusterID,
+	})
+
 	// 获取集群配置
 	cluster, err := s.clusterRepo.FindByID(ctx, aclModel.ClusterID)
 	if err != nil {
@@ -209,6 +222,7 @@ func (s *Service) DeleteACL(ctx context.Context, aclID int64) error {
 	if _, err := adminClient.DeleteACL(filter, false); err != nil {
 		return fmt.Errorf("failed to delete acl from kafka: %w", err)
 	}
+	audit.SetAfter(ctx, map[string]interface{}{"deleted": true, "acl_id": aclID})
 
 	// 从数据库删除 ACL
 	if err := s.aclRepo.Delete(ctx, aclID); err != nil {
