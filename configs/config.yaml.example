@@ -93,6 +93,11 @@ inspection:
   retention_days: 90   # 报告保留天数
   concurrency: 5       # 单轮巡检并发集群数
 
+# 审计增强（2026-12-21）：channel 满/DB 写失败时落盘兜底，周期回放补录，审计不丢
+audit:
+  fallback_path: "./data/audit_fallback.jsonl"  # 兜底 JSONL 文件路径，置空则关闭兜底（回到旧丢弃行为）
+  replay_interval: 300                          # 兜底回放间隔（秒），启动时立即回放一次
+
 # 配置说明：
 # 1. JWT Secret: 用于签名 JWT Token，必须保密
 # 2. Encryption Key: 用于加密集群认证信息，必须是 32 字节（Base64 编码后 44 字符）

@@ -6,7 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"kafka-management-platform/internal/models"
@@ -26,6 +31,8 @@ var (
 	ErrInvalidResourceType = errors.New("invalid resource_type")
 	// ErrInvalidStatus 无效的状态
 	ErrInvalidStatus = errors.New("invalid status")
+	// ErrFallbackDisabled 兜底落盘未启用
+	ErrFallbackDisabled = errors.New("audit fallback disabled")
 )
 
 // ValidActions 有效的操作类型
@@ -72,12 +79,12 @@ var ValidActions = map[string]bool{
 	// 监控
 	"view_metrics": true,
 	// 工单
-	"submit_ticket":           true,
-	"approve_ticket":          true,
-	"reject_ticket":           true,
-	"cancel_ticket":           true,
-	"retry_ticket":            true,
-	"view_ticket_credential":  true,
+	"submit_ticket":          true,
+	"approve_ticket":         true,
+	"reject_ticket":          true,
+	"cancel_ticket":          true,
+	"retry_ticket":           true,
+	"view_ticket_credential": true,
 }
 
 // ValidResourceTypes 有效的资源类型
@@ -93,6 +100,9 @@ var ValidResourceTypes = map[string]bool{
 	"audit_log":        true,
 	"topic_permission": true,
 	"ticket":           true,
+	"inspection":       true,
+	"consumer_group":   true,
+	"host_mapping":     true,
 }
 
 // ValidStatuses 有效的状态
@@ -118,6 +128,11 @@ type LogRequest struct {
 // Service 审计服务
 type Service struct {
 	auditLogRepo repository.AuditLogRepository
+
+	// 兜底落盘（2026-12-21 审计增强）：channel 满/DB 写失败时写本地 JSONL，
+	// 周期回放补录入库，替代原「直接丢弃」策略，保证审计不丢。
+	fallbackPath string
+	fallbackMu   sync.Mutex
 }
 
 // NewService 创建审计服务
@@ -134,15 +149,25 @@ func (s *Service) Log(ctx context.Context, req *LogRequest) error {
 		return err
 	}
 
-	// 将 details 转换为 JSON 字符串
+	// 将 details 转换为 JSON 字符串并入库；DB 失败时兜底落盘（丢失点 2）
+	if err := s.auditLogRepo.Create(ctx, s.buildAuditLog(req)); err != nil {
+		if fbErr := s.WriteFallback(req); fbErr != nil && !errors.Is(fbErr, ErrFallbackDisabled) {
+			log.Printf("[Audit] DB write failed AND fallback write failed: db=%v fallback=%v action=%s", err, fbErr, req.Action)
+		}
+		return err
+	}
+	return nil
+}
+
+// buildAuditLog 由 LogRequest 构建入库模型（Log 与回放共用）
+func (s *Service) buildAuditLog(req *LogRequest) *models.AuditLog {
 	var detailsStr string
 	if req.Details != nil {
 		if b, err := json.Marshal(req.Details); err == nil {
 			detailsStr = string(b)
 		}
 	}
-
-	auditLog := &models.AuditLog{
+	return &models.AuditLog{
 		UserID:     req.UserID,
 		Username:   req.Username,
 		Action:     req.Action,
@@ -154,8 +179,129 @@ func (s *Service) Log(ctx context.Context, req *LogRequest) error {
 		UserAgent:  req.UserAgent,
 		Status:     models.AuditStatus(req.Status),
 	}
+}
 
-	return s.auditLogRepo.Create(ctx, auditLog)
+// EnableFallback 启用兜底落盘（path 为空则不启用，保持旧行为）
+func (s *Service) EnableFallback(path string) {
+	if path == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
+		log.Printf("[Audit] Failed to create fallback dir, fallback disabled: %v", err)
+		return
+	}
+	s.fallbackMu.Lock()
+	s.fallbackPath = path
+	s.fallbackMu.Unlock()
+}
+
+// WriteFallback 追加一条审计记录到兜底 JSONL 文件（channel 满/DB 失败时调用）
+func (s *Service) WriteFallback(req *LogRequest) error {
+	s.fallbackMu.Lock()
+	defer s.fallbackMu.Unlock()
+	if s.fallbackPath == "" {
+		return ErrFallbackDisabled
+	}
+	line, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(s.fallbackPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ReplayFallback 回放兜底文件补录入库；全部成功则删除文件，部分失败则保留失败行。
+// 返回成功补录条数。与 WriteFallback 互斥，回放期间的新兜底写入不会丢。
+func (s *Service) ReplayFallback(ctx context.Context) (int, error) {
+	s.fallbackMu.Lock()
+	defer s.fallbackMu.Unlock()
+	if s.fallbackPath == "" {
+		return 0, nil
+	}
+	data, err := os.ReadFile(s.fallbackPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	inserted := 0
+	var failed []string
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var req LogRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			// 畸形行保留待人工处理，不静默丢弃
+			failed = append(failed, line)
+			continue
+		}
+		if err := s.auditLogRepo.Create(ctx, s.buildAuditLog(&req)); err != nil {
+			failed = append(failed, line)
+			continue
+		}
+		inserted++
+	}
+	if len(failed) == 0 {
+		if err := os.Remove(s.fallbackPath); err != nil && !os.IsNotExist(err) {
+			return inserted, err
+		}
+	} else {
+		if err := os.WriteFile(s.fallbackPath, []byte(strings.Join(failed, "\n")+"\n"), 0600); err != nil {
+			return inserted, err
+		}
+	}
+	return inserted, nil
+}
+
+// StartFallbackReplay 启动周期回放（启动时立即回放一次，之后按间隔；ctx 取消即停）
+func (s *Service) StartFallbackReplay(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Minute
+	}
+	go func() {
+		if n, err := s.ReplayFallback(ctx); err != nil {
+			log.Printf("[Audit] Fallback replay failed: %v", err)
+		} else if n > 0 {
+			log.Printf("[Audit] Fallback replayed %d records on startup", n)
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if n, err := s.ReplayFallback(ctx); err != nil {
+					log.Printf("[Audit] Fallback replay failed: %v", err)
+				} else if n > 0 {
+					log.Printf("[Audit] Fallback replayed %d records", n)
+				}
+			}
+		}
+	}()
+}
+
+// GetFilters 筛选选项动态数据源：实际存在的操作类型/资源类型（2026-12-21）
+func (s *Service) GetFilters(ctx context.Context) (actions, resources []string, err error) {
+	actions, err = s.auditLogRepo.DistinctActions(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	resources, err = s.auditLogRepo.DistinctResources(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return actions, resources, nil
 }
 
 // LogGin 记录审计日志（使用 gin.Context）
@@ -411,6 +557,16 @@ func (h *Handler) ListAuditLogs(c *gin.Context) {
 		"page":  page,
 		"size":  pageSize,
 	})
+}
+
+// GetFilters 处理筛选选项请求（动态返回实际存在的操作/资源类型）
+func (h *Handler) GetFilters(c *gin.Context) {
+	actions, resources, err := h.svc.GetFilters(c.Request.Context())
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"actions": actions, "resources": resources})
 }
 
 // CleanLogs 处理清理过期日志请求

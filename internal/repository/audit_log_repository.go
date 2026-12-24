@@ -16,17 +16,19 @@ type AuditLogRepository interface {
 	List(ctx context.Context, filter *AuditLogFilter, offset, limit int) ([]*models.AuditLog, int64, error)
 	Query(ctx context.Context, userID *int64, username, action, resourceType, status *string, startTime, endTime *time.Time, limit, offset int) ([]models.AuditLog, int64, error)
 	DeleteBefore(ctx context.Context, before time.Time) (int64, error)
+	DistinctActions(ctx context.Context) ([]string, error)
+	DistinctResources(ctx context.Context) ([]string, error)
 }
 
 // AuditLogFilter 审计日志过滤条件
 type AuditLogFilter struct {
-	UserID     *int64
-	Action     string
-	Resource   string
-	ClusterID  *int64
-	Status     models.AuditStatus
-	StartTime  *time.Time
-	EndTime    *time.Time
+	UserID    *int64
+	Action    string
+	Resource  string
+	ClusterID *int64
+	Status    models.AuditStatus
+	StartTime *time.Time
+	EndTime   *time.Time
 }
 
 type auditLogRepository struct {
@@ -103,6 +105,22 @@ func (r *auditLogRepository) DeleteBefore(ctx context.Context, before time.Time)
 		Where("created_at < ?", before).
 		Delete(&models.AuditLog{})
 	return result.RowsAffected, result.Error
+}
+
+// DistinctActions 实际存在的操作类型（筛选下拉框动态选项，2026-12-21）
+func (r *auditLogRepository) DistinctActions(ctx context.Context) ([]string, error) {
+	var actions []string
+	err := r.db.WithContext(ctx).Model(&models.AuditLog{}).
+		Distinct().Order("action ASC").Pluck("action", &actions).Error
+	return actions, err
+}
+
+// DistinctResources 实际存在的资源类型
+func (r *auditLogRepository) DistinctResources(ctx context.Context) ([]string, error) {
+	var resources []string
+	err := r.db.WithContext(ctx).Model(&models.AuditLog{}).
+		Distinct().Order("resource ASC").Pluck("resource", &resources).Error
+	return resources, err
 }
 
 // Query 查询审计日志（兼容服务层调用）

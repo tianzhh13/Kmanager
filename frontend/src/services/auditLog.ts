@@ -43,6 +43,10 @@ export const auditLogAPI = {
   // 获取审计日志列表
   list: (params: AuditLogParams) => 
     axios.get<AuditLogResponse>('/audit-logs', { params }),
+
+  // 筛选选项动态数据源：库内实际存在的操作/资源类型（2026-12-21）
+  filters: () =>
+    axios.get<{ actions: string[]; resources: string[] }>('/audit-logs/filters'),
   
   // 获取单条审计日志
   get: (id: number) => 

@@ -36,9 +36,9 @@ func AuditMiddleware(auditSvc *audit.Service) gin.HandlerFunc {
 	}
 
 	return func(c *gin.Context) {
-		// 跳过监控查询接口（会产生大量日志）
-		path := c.Request.URL.Path
-		if strings.Contains(path, "/metrics") && c.Request.Method == "GET" {
+		// 审计范围（2026-12-21 降噪）：只读 GET 默认不记录（保留消息查询/导出/SSO 等敏感读），
+		// 监控批量查询（POST 但只读语义）显式排除
+		if !shouldAudit(c.Request.Method, c.Request.URL.Path) {
 			c.Next()
 			return
 		}
@@ -53,6 +53,9 @@ func AuditMiddleware(auditSvc *audit.Service) gin.HandlerFunc {
 			requestBody, _ = io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
 			c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
 		}
+
+		// 注入变更前后值捕获容器（业务 service 通过 audit.SetBefore/SetAfter 写入）
+		c.Request = c.Request.WithContext(audit.WithChangeCapture(c.Request.Context()))
 
 		// 处理请求
 		c.Next()
@@ -90,6 +93,16 @@ func AuditMiddleware(auditSvc *audit.Service) gin.HandlerFunc {
 			details["request_body"] = string(sanitizedBody)
 		}
 
+		// 变更前后值（业务 service 通过捕获容器写入，2026-12-21 审计增强）
+		if before, after, hasChange := audit.GetChangeCapture(c.Request.Context()); hasChange {
+			if before != nil {
+				details["before"] = before
+			}
+			if after != nil {
+				details["after"] = after
+			}
+		}
+
 		status := "success"
 		if c.Writer.Status() >= 400 {
 			status = "failed"
@@ -113,8 +126,30 @@ func AuditMiddleware(auditSvc *audit.Service) gin.HandlerFunc {
 		select {
 		case ch <- task:
 		default:
-			log.Printf("[AuditMiddleware] Channel full, audit log dropped: action=%s", action)
+			// 丢失点 1：channel 满 → 兜底落盘（替代原直接丢弃，2026-12-21）
+			if err := auditSvc.WriteFallback(task.request); err != nil {
+				log.Printf("[AuditMiddleware] Channel full AND fallback failed, audit log dropped: action=%s err=%v", action, err)
+			} else {
+				log.Printf("[AuditMiddleware] Channel full, audit log spooled to fallback file: action=%s", action)
+			}
 		}
+	}
+}
+
+// shouldAudit 审计范围判定（纯函数便于单测）：
+//   - GET/HEAD/OPTIONS 只读默认不记录；保留敏感读：消息查询(/messages)、导出(/export)、SSO 回调
+//   - POST /metrics/batch-query 为只读语义的高频噪音，显式排除
+//   - 其余写操作（POST/PUT/DELETE/PATCH）全部记录
+func shouldAudit(method, path string) bool {
+	switch method {
+	case "GET", "HEAD", "OPTIONS":
+		return strings.Contains(path, "/messages") ||
+			strings.Contains(path, "/export") ||
+			strings.Contains(path, "/auth/sso")
+	case "POST":
+		return !strings.Contains(path, "/metrics/batch-query")
+	default:
+		return true
 	}
 }
 
@@ -149,6 +184,14 @@ func getResourceType(path string) string {
 		return "audit_log"
 	case strings.Contains(path, "/topic-permissions"):
 		return "topic_permission"
+	case strings.Contains(path, "/inspections"):
+		return "inspection"
+	case strings.Contains(path, "/consumer-groups"):
+		return "consumer_group"
+	case strings.Contains(path, "/tickets"):
+		return "ticket"
+	case strings.Contains(path, "/host-mappings"):
+		return "host_mapping"
 	default:
 		return "system"
 	}

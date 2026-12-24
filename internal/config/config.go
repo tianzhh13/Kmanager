@@ -21,6 +21,7 @@ type Config struct {
 	CORS            CORSConfig            `mapstructure:"cors"`
 	Kerberos        KerberosConfig        `mapstructure:"kerberos"`
 	Inspection      InspectionConfig      `mapstructure:"inspection"`
+	Audit           AuditConfig           `mapstructure:"audit"`
 }
 
 // CookieConfig Cookie 配置
@@ -59,6 +60,12 @@ type InspectionConfig struct {
 	DeepHour      int  `mapstructure:"deep_hour"`      // 深巡时刻（0–23），默认 9
 	RetentionDays int  `mapstructure:"retention_days"` // 报告保留天数，默认 90
 	Concurrency   int  `mapstructure:"concurrency"`    // 单轮巡检并发集群数，默认 5
+}
+
+// AuditConfig 审计增强配置（2026-12-21）
+type AuditConfig struct {
+	FallbackPath   string `mapstructure:"fallback_path"`   // channel 满/DB 失败时的兜底 JSONL 文件路径，空则关闭兜底
+	ReplayInterval int    `mapstructure:"replay_interval"` // 兜底回放间隔（秒），默认 300
 }
 
 // CollectorConfig 独立数据采集器配置
@@ -220,6 +227,10 @@ func setDefaults() {
 
 	// SyncWorker 默认配置
 	viper.SetDefault("syncworker.interval", 30)
+
+	// 审计兜底默认配置（channel 满/DB 失败落盘 JSONL，周期回放补录）
+	viper.SetDefault("audit.fallback_path", "./data/audit_fallback.jsonl")
+	viper.SetDefault("audit.replay_interval", 300)
 
 	// 巡检默认配置（每日 08:00 快巡 + 周一 09:00 深巡）
 	viper.SetDefault("inspection.enabled", true)

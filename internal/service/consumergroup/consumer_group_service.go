@@ -10,6 +10,7 @@ import (
 	"kafka-management-platform/internal/logger"
 	"kafka-management-platform/internal/models"
 	"kafka-management-platform/internal/repository"
+	"kafka-management-platform/internal/service/audit"
 	"kafka-management-platform/internal/service/monitor"
 	"kafka-management-platform/pkg/encryption"
 	"kafka-management-platform/pkg/kafka"
@@ -27,7 +28,7 @@ type LagProvider interface {
 type Service struct {
 	clusterRepo     repository.ClusterRepository
 	activityRepo    repository.ConsumerGroupRepository
-	lagSvc           LagProvider
+	lagSvc          LagProvider
 	encryptionSvc   *encryption.Service
 	kerberosBaseDir string
 }
@@ -86,11 +87,11 @@ type TopicPartition struct {
 
 // ConsumerGroupDetail 消费组详情（实时 + 时间线）
 type ConsumerGroupDetail struct {
-	GroupID     string           `json:"group_id"`
-	State      string           `json:"state"`
-	ProtocolType string          `json:"protocol_type"`
-	Protocol   string           `json:"protocol"`
-	Members    []GroupMemberInfo `json:"members"`
+	GroupID      string            `json:"group_id"`
+	State        string            `json:"state"`
+	ProtocolType string            `json:"protocol_type"`
+	Protocol     string            `json:"protocol"`
+	Members      []GroupMemberInfo `json:"members"`
 
 	// 时间线（来自采集器活动表；无记录时为零值）
 	LastOffsetUpdateAt *time.Time `json:"last_offset_update_at"` // 最后提交偏移时间
@@ -109,7 +110,7 @@ type ConsumerGroupSummary struct {
 	MemberCount        int        `json:"member_count"`
 	StaticMemberCount  int        `json:"static_member_count"` // KIP-345 静态成员数
 	TotalLag           int64      `json:"total_lag"`
-	Topics             []string   `json:"topics"`               // 订阅的 topic 列表
+	Topics             []string   `json:"topics"` // 订阅的 topic 列表
 	LastOffsetUpdateAt *time.Time `json:"last_offset_update_at"`
 	LastSeenAt         *time.Time `json:"last_seen_at"`
 	FirstSeenAt        *time.Time `json:"first_seen_at"`
@@ -138,8 +139,8 @@ type GroupTimelineResponse struct {
 
 // StaleGroupsResponse 僵尸组分析响应
 type StaleGroupsResponse struct {
-	Groups       []StaleGroupInfo `json:"groups"`
-	ThresholdDays int             `json:"threshold_days"`
+	Groups        []StaleGroupInfo `json:"groups"`
+	ThresholdDays int              `json:"threshold_days"`
 }
 
 // StaleGroupInfo 僵尸组信息（Empty 且长期无提交）
@@ -452,6 +453,9 @@ func (s *Service) DeleteConsumerGroup(ctx context.Context, clusterID int64, grou
 	}
 	defer adminClient.Close()
 
+	// 审计前值（2026-12-21）
+	before := map[string]interface{}{"group_id": groupID, "cluster_id": clusterID}
+
 	// 安全校验：仅 Empty 状态组可删除
 	if !skipEmptyCheck {
 		descs, err := adminClient.DescribeConsumerGroups([]string{groupID})
@@ -468,7 +472,9 @@ func (s *Service) DeleteConsumerGroup(ctx context.Context, clusterID int64, grou
 		if desc.State != models.GroupStateEmpty && desc.State != models.GroupStateDead {
 			return fmt.Errorf("consumer group is %s (not Empty): only empty groups can be deleted to avoid interrupting active consumers", desc.State)
 		}
+		before["state"] = string(desc.State)
 	}
+	audit.SetBefore(ctx, before)
 
 	// 1. 删除已提交 offset（僵尸组核心清理动作）
 	if err := adminClient.DeleteConsumerGroupOffsets(groupID); err != nil {
@@ -490,6 +496,7 @@ func (s *Service) DeleteConsumerGroup(ctx context.Context, clusterID int64, grou
 		ToState:   models.GroupStateDead,
 		Detail:    "deleted via management platform",
 	})
+	audit.SetAfter(ctx, map[string]interface{}{"deleted": true, "group_id": groupID})
 
 	return nil
 }
