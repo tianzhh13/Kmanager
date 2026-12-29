@@ -516,7 +516,7 @@ const TopicMonitor: React.FC<TopicMonitorProps> = ({ cluster, timeRange, quickRa
                 {cgLagLoading && <span style={{ fontSize: 11, color: 'var(--text-3)' }}>Lag 加载中...</span>}
               </div>
               <div style={{ overflowX: 'auto' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 100px 80px 90px 100px', gap: 0, minWidth: 500 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 170px 80px 90px 110px', gap: 0, minWidth: 580 }}>
                   <div className="bento-grid-header">GROUP</div>
                   <div className="bento-grid-header">STATE</div>
                   <div className="bento-grid-header">MEMBERS</div>

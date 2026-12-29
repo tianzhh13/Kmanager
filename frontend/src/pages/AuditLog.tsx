@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { Modal, Select, Button, message, DatePicker, InputNumber } from 'antd'
+import { Modal, Select, Button, message, DatePicker, InputNumber, Tooltip } from 'antd'
 import { DownloadOutlined, EyeOutlined, DeleteOutlined } from '@ant-design/icons'
 import { auditLogAPI } from '../services/auditLog'
 import { SearchBar, LabelTag } from '../components/bento'
@@ -60,6 +60,75 @@ const defaultResourceOptions = [
 const actionLabelMap: Record<string, string> = Object.fromEntries(defaultActionOptions.map(o => [o.value, o.label]))
 const resourceLabelMap: Record<string, string> = Object.fromEntries(defaultResourceOptions.map(o => [o.value, o.label]))
 
+// HTTP 格式 action（中间件记录 METHOD + 路由模板）→ 语义中文名，
+// 与 login/logout 等语义动作统一展示（2026-12-28）；筛选值仍用原始 action
+const httpActionLabels: Record<string, string> = {
+  'POST /kmanager/api/v1/auth/login': '登录',
+  'POST /kmanager/api/v1/auth/logout': '登出',
+  'POST /kmanager/api/v1/auth/refresh': '刷新令牌',
+  'GET /kmanager/api/v1/auth/sso/:provider/callback': 'SSO回调',
+  'POST /kmanager/api/v1/users': '创建用户',
+  'PUT /kmanager/api/v1/users/:id': '更新用户',
+  'DELETE /kmanager/api/v1/users/:id': '删除用户',
+  'PUT /kmanager/api/v1/users/:id/password': '修改密码',
+  'POST /kmanager/api/v1/users/:id/disable': '禁用用户',
+  'POST /kmanager/api/v1/users/:id/enable': '启用用户',
+  'POST /kmanager/api/v1/clusters': '创建集群',
+  'PUT /kmanager/api/v1/clusters/:id': '更新集群',
+  'DELETE /kmanager/api/v1/clusters/:id': '删除集群',
+  'POST /kmanager/api/v1/clusters/:id/test': '测试连接',
+  'POST /kmanager/api/v1/clusters/test-connection': '测试连接(创建前)',
+  'POST /kmanager/api/v1/clusters/upload-keytab': '上传Keytab',
+  'DELETE /kmanager/api/v1/clusters/upload-keytab': '删除临时Keytab',
+  'POST /kmanager/api/v1/clusters/:id/grant': '授权集群访问',
+  'POST /kmanager/api/v1/clusters/:id/revoke': '撤销集群访问',
+  'POST /kmanager/api/v1/topics': '创建Topic',
+  'PUT /kmanager/api/v1/topics/:name/description': '更新Topic描述',
+  'DELETE /kmanager/api/v1/topics/:name': '删除Topic',
+  'PUT /kmanager/api/v1/topics/:name/config': '更新Topic配置',
+  'POST /kmanager/api/v1/topics/sync/:id': '同步Topic',
+  'POST /kmanager/api/v1/topics/check-names': 'Topic名称预检',
+  'POST /kmanager/api/v1/topics/:name/messages': '查询消息',
+  'POST /kmanager/api/v1/acls': '创建ACL',
+  'DELETE /kmanager/api/v1/acls/:id': '删除ACL',
+  'DELETE /kmanager/api/v1/acls/kafka': '删除Kafka ACL',
+  'POST /kmanager/api/v1/acls/batch-delete': '批量删除ACL',
+  'POST /kmanager/api/v1/acls/sync/:id': '同步ACL',
+  'POST /kmanager/api/v1/scram-users': '创建SCRAM用户',
+  'DELETE /kmanager/api/v1/scram-users/:username': '删除SCRAM用户',
+  'POST /kmanager/api/v1/scram-users/sync/:id': '同步SCRAM用户',
+  'POST /kmanager/api/v1/tickets': '提交工单',
+  'POST /kmanager/api/v1/tickets/:id/approve': '审批通过',
+  'POST /kmanager/api/v1/tickets/:id/reject': '审批驳回',
+  'POST /kmanager/api/v1/tickets/:id/cancel': '撤销工单',
+  'POST /kmanager/api/v1/tickets/:id/retry': '重试工单',
+  'POST /kmanager/api/v1/tickets/:id/credentials': '领取凭证',
+  'DELETE /kmanager/api/v1/consumer-groups/:groupId': '删除消费组',
+  'POST /kmanager/api/v1/inspections': '触发巡检',
+  'POST /kmanager/api/v1/topic-permissions': '分配Topic权限',
+  'POST /kmanager/api/v1/topic-permissions/batch': '批量分配Topic权限',
+  'DELETE /kmanager/api/v1/topic-permissions': '撤销Topic权限',
+  'POST /kmanager/api/v1/host-mappings': '创建主机映射',
+  'PUT /kmanager/api/v1/host-mappings/:id': '更新主机映射',
+  'DELETE /kmanager/api/v1/host-mappings/:id': '删除主机映射',
+  'GET /kmanager/api/v1/audit-logs/export': '导出日志',
+  'DELETE /kmanager/api/v1/audit-logs/clean': '清理日志',
+}
+
+// 统一展示名：语义动作 → HTTP 映射 → 原样兜底
+const actionLabel = (action: string): string =>
+  actionLabelMap[action] || httpActionLabels[action] || action
+
+// 详情 JSON 格式化（缩进美化，解析失败原样返回）
+const formatDetails = (details: string): string => {
+  if (!details) return '-'
+  try {
+    return JSON.stringify(JSON.parse(details), null, 2)
+  } catch {
+    return details
+  }
+}
+
 interface AuditLog {
   log_id: number
   user_id: number
@@ -100,7 +169,7 @@ const AuditLogPage: React.FC = () => {
     auditLogAPI.filters().then(res => {
       const acts = res.data.actions || []
       const ress = res.data.resources || []
-      if (acts.length > 0) setActionOptions(acts.map(a => ({ label: actionLabelMap[a] || a, value: a })))
+      if (acts.length > 0) setActionOptions(acts.map(a => ({ label: actionLabel(a), value: a })))
       if (ress.length > 0) setResourceOptions(ress.map(r => ({ label: resourceLabelMap[r] || r, value: r })))
     }).catch(() => { /* 拉取失败保留默认选项 */ })
   }, [])
@@ -222,12 +291,19 @@ const AuditLogPage: React.FC = () => {
   const getActionColor = (act: string): 'green' | 'orange' | 'red' | 'purple' | 'pink' | 'blue' | 'neutral' => {
     if (act.includes('login')) return 'green'
     if (act.includes('logout')) return 'neutral'
+    if (act.includes('approve')) return 'green'
+    if (act.includes('reject') || act.includes('clean')) return 'red'
     if (act.includes('create')) return 'green'
-    if (act.includes('update')) return 'orange'
+    if (act.includes('update') || act.includes('password') || act.includes('description') || act.includes('config')) return 'orange'
     if (act.includes('delete')) return 'red'
-    if (act.includes('grant')) return 'purple'
-    if (act.includes('revoke')) return 'pink'
-    if (act.includes('sync')) return 'blue'
+    if (act.includes('grant') || act.includes('credential') || act.includes('inspections')) return 'purple'
+    if (act.includes('revoke') || act.includes('cancel') || act.includes('disable')) return 'pink'
+    if (act.includes('sync') || act.includes('messages') || act.includes('export') || act.includes('test')) return 'blue'
+    if (act.includes('enable')) return 'green'
+    // HTTP 格式兜底按方法着色
+    if (act.startsWith('DELETE ')) return 'red'
+    if (act.startsWith('PUT ') || act.startsWith('PATCH ')) return 'orange'
+    if (act.startsWith('POST ')) return 'green'
     return 'neutral'
   }
 
@@ -312,7 +388,9 @@ const AuditLogPage: React.FC = () => {
             <div style={{ fontSize: 12, color: 'var(--text-3)' }}>{new Date(log.created_at).toLocaleString('zh-CN')}</div>
             <div style={{ fontWeight: 700, fontSize: 13 }}>{log.username}</div>
             <div style={{ overflow: 'hidden', maxWidth: '100%' }}>
-              <LabelTag text={log.action} color={getActionColor(log.action)} />
+              <Tooltip title={log.action}>
+                <span><LabelTag text={actionLabel(log.action)} color={getActionColor(log.action)} /></span>
+              </Tooltip>
             </div>
             <div style={{ fontSize: 12 }}>{log.resource}</div>
             <div style={{ fontSize: 12, fontFamily: 'var(--font-mono)', color: 'var(--text-3)' }}>{log.resource_id}</div>
@@ -360,7 +438,7 @@ const AuditLogPage: React.FC = () => {
         open={detailVisible}
         onCancel={() => setDetailVisible(false)}
         footer={null}
-        width={600}
+        width={720}
       >
         {currentLog && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -370,7 +448,10 @@ const AuditLogPage: React.FC = () => {
               <span style={{ color: 'var(--text-3)' }}>用户</span>
               <span><strong>{currentLog.username}</strong></span>
               <span style={{ color: 'var(--text-3)' }}>操作</span>
-              <span><LabelTag text={currentLog.action} color={getActionColor(currentLog.action)} /></span>
+              <span>
+                <LabelTag text={actionLabel(currentLog.action)} color={getActionColor(currentLog.action)} />
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-3)', marginTop: 4, wordBreak: 'break-all' }}>{currentLog.action}</div>
+              </span>
               <span style={{ color: 'var(--text-3)' }}>资源类型</span>
               <span>{currentLog.resource}</span>
               <span style={{ color: 'var(--text-3)' }}>资源ID</span>
@@ -381,8 +462,14 @@ const AuditLogPage: React.FC = () => {
               <span style={{ fontFamily: 'var(--font-mono)' }}>{currentLog.ip_address}</span>
               <span style={{ color: 'var(--text-3)' }}>用户代理</span>
               <span style={{ wordBreak: 'break-all' }}>{currentLog.user_agent}</span>
-              <span style={{ color: 'var(--text-3)' }}>详情</span>
-              <span>{currentLog.details || '-'}</span>
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ color: 'var(--text-3)', fontSize: 13, marginBottom: 6 }}>详情</div>
+              <pre style={{
+                margin: 0, padding: '10px 12px', background: 'rgba(0,0,0,0.03)',
+                borderRadius: 'var(--radius-md)', fontSize: 12, fontFamily: 'var(--font-mono)',
+                whiteSpace: 'pre-wrap', wordBreak: 'break-all', maxHeight: 360, overflow: 'auto',
+              }}>{formatDetails(currentLog.details)}</pre>
             </div>
             {currentLog.error_msg && (
               <div style={{ padding: '10px 12px', background: 'rgba(239,68,68,0.06)', borderRadius: 'var(--radius-md)', fontSize: 13, border: '1px solid rgba(239,68,68,0.15)' }}>
