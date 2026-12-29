@@ -35,7 +35,16 @@ const defaultActionOptions = [
   { label: '删除SCRAM用户', value: 'delete_scram_user' },
   { label: '同步SCRAM用户', value: 'sync_scram_users' },
   { label: '分配Topic权限', value: 'assign_topic_permission' },
+  { label: '批量分配Topic权限', value: 'batch_assign_topic_permission' },
   { label: '撤销Topic权限', value: 'revoke_topic_permission' },
+  { label: '上传Keytab', value: 'upload_keytab' },
+  { label: '提交工单', value: 'submit_ticket' },
+  { label: '审批通过', value: 'approve_ticket' },
+  { label: '审批驳回', value: 'reject_ticket' },
+  { label: '撤回工单', value: 'cancel_ticket' },
+  { label: '重试工单', value: 'retry_ticket' },
+  { label: '查看工单凭证', value: 'view_ticket_credential' },
+  { label: '查看监控', value: 'view_metrics' },
   { label: '导出日志', value: 'export_logs' },
   { label: '清理日志', value: 'clean_logs' },
 ]
@@ -291,14 +300,14 @@ const AuditLogPage: React.FC = () => {
   const getActionColor = (act: string): 'green' | 'orange' | 'red' | 'purple' | 'pink' | 'blue' | 'neutral' => {
     if (act.includes('login')) return 'green'
     if (act.includes('logout')) return 'neutral'
-    if (act.includes('approve')) return 'green'
+    if (act.includes('approve') || act.includes('submit')) return 'green'
     if (act.includes('reject') || act.includes('clean')) return 'red'
     if (act.includes('create')) return 'green'
     if (act.includes('update') || act.includes('password') || act.includes('description') || act.includes('config')) return 'orange'
     if (act.includes('delete')) return 'red'
     if (act.includes('grant') || act.includes('credential') || act.includes('inspections')) return 'purple'
     if (act.includes('revoke') || act.includes('cancel') || act.includes('disable')) return 'pink'
-    if (act.includes('sync') || act.includes('messages') || act.includes('export') || act.includes('test')) return 'blue'
+    if (act.includes('sync') || act.includes('messages') || act.includes('export') || act.includes('test') || act.includes('retry') || act.includes('upload')) return 'blue'
     if (act.includes('enable')) return 'green'
     // HTTP 格式兜底按方法着色
     if (act.startsWith('DELETE ')) return 'red'
